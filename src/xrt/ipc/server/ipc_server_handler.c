@@ -2417,9 +2417,61 @@ ipc_handle_device_is_form_factor_available(volatile struct ipc_client_state *ics
 	return xrt_device_is_form_factor_available(xdev, form_factor, out_available);
 }
 
+//! The client's ID of @p xdev, or -1 if it has none (yet).
+static int32_t
+get_client_xdev_id(volatile struct ipc_client_state *ics, struct xrt_device *xdev)
+{
+	if (xdev == NULL) {
+		return -1;
+	}
+
+	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
+		if (ics->objects.xdevs[i] == xdev) {
+			return (int32_t)i;
+		}
+	}
+
+	return -1;
+}
+
+/*!
+ * The hand-tracking roles in shared memory are filled in when the client
+ * connects, but a driver can fill them in later (steamvr_lh, when a controller
+ * with a skeleton is hotplugged). Refresh the client's copy, it re-reads them
+ * when the get_roles call returns (see ipc_client_system_devices_get_roles).
+ */
+static void
+update_hand_tracking_roles(volatile struct ipc_client_state *ics)
+{
+	struct ipc_shared_memory *ism = get_ism(ics);
+	struct xrt_system_devices *xsysd = ics->server->xsysd;
+
+#define UPDATE_HT_ROLE(SRC, HAND)                                                                                      \
+	do {                                                                                                           \
+		int32_t id = get_client_xdev_id(ics, xsysd->static_roles.hand_tracking.SRC.HAND);                      \
+		if (id >= 0 && ism->roles.hand_tracking.SRC.HAND != id) {                                              \
+			ism->roles.hand_tracking.SRC.HAND = id;                                                        \
+		}                                                                                                      \
+	} while (false)
+
+	UPDATE_HT_ROLE(unobstructed, left);
+	UPDATE_HT_ROLE(unobstructed, right);
+	UPDATE_HT_ROLE(conforming, left);
+	UPDATE_HT_ROLE(conforming, right);
+
+#undef UPDATE_HT_ROLE
+
+	// Follows the hand-tracking roles, see steamvr_fill_ht_roles.
+	ism->supported = xsysd->supported;
+}
+
 xrt_result_t
 ipc_handle_system_devices_get_list(volatile struct ipc_client_state *ics, struct ipc_device_list *out_list)
 {
+	// Pick up devices hotplugged after this client connected.
+	xrt_result_t xret = ipc_server_objects_register_xsysd_devices(ics, NULL);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_register_xsysd_devices");
+
 	// Count and collect device types
 	uint32_t count = 0;
 	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
@@ -2437,8 +2489,20 @@ ipc_handle_system_devices_get_list(volatile struct ipc_client_state *ics, struct
 }
 
 xrt_result_t
-ipc_handle_system_devices_get_roles(volatile struct ipc_client_state *ics, struct xrt_system_roles *out_roles)
+ipc_handle_system_devices_get_roles(volatile struct ipc_client_state *ics,
+                                    struct xrt_system_roles *out_roles,
+                                    uint32_t *out_device_count)
 {
+	/*
+	 * Register any devices hotplugged after this client connected, and
+	 * report the resulting count so the client knows to refresh its
+	 * device list (with a get_list call) before resolving role indices.
+	 */
+	xrt_result_t xret = ipc_server_objects_register_xsysd_devices(ics, out_device_count);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_register_xsysd_devices");
+
+	update_hand_tracking_roles(ics);
+
 	return xrt_system_devices_get_roles(ics->server->xsysd, out_roles);
 }
 

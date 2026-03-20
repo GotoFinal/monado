@@ -1425,15 +1425,21 @@ session_sync_io_cache_locked(struct oxr_logger *log,
 		return sync_ret;
 	}
 
+	/*
+	 * Only add to the caller's flag: it is already set for the hotplug
+	 * that made the cache stale, and the rebind reports no change then.
+	 */
+	bool rebind_changed_profile = false;
 	sync_ret = session_update_action_bindings( //
 	    log,                                   //
 	    inst,                                  //
 	    sess_context,                          //
 	    roles,                                 //
-	    out_interaction_profile_changed);      //
+	    &rebind_changed_profile);              //
 	if (sync_ret != XR_SUCCESS) {
 		return sync_ret;
 	}
+	*out_interaction_profile_changed |= rebind_changed_profile;
 
 	// If the layout changed yet again, the next xrSyncActions recreates it.
 	return oxr_io_cache_sync(log, &sess_context->io_cache, &io_cache_stale);
@@ -1535,6 +1541,20 @@ oxr_action_sync_data_with_context(struct oxr_logger *log,
 				return update_ret;
 			}
 		}
+
+		/*
+		 * Device hotplug: send the interaction profile changed event
+		 * even when the roles stayed the same; OpenVR translation
+		 * layers (xrizer) only re-scan the device list for trackers on
+		 * this event, and native apps just re-query their (unchanged)
+		 * profile. The fetch of the roles above already refreshed the
+		 * device list over IPC. The first sync only primes the count.
+		 */
+		uint32_t device_count = sess->sys->xsysd->static_xdev_count;
+		if (sess_context->known_device_count != 0 && device_count > sess_context->known_device_count) {
+			*out_interaction_profile_changed = true;
+		}
+		sess_context->known_device_count = device_count;
 		os_mutex_unlock(&sess_context->sync_actions_mutex);
 	}
 

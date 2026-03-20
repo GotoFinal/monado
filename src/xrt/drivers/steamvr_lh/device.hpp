@@ -35,11 +35,22 @@
 #include <array>
 #include <optional>
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
 class Context;
-struct InputClass;
+
+struct InputClass
+{
+	xrt_device_name name;
+	const std::vector<xrt_input_name> poses;
+	const std::unordered_map<std::string_view, xrt_input_name> non_poses;
+};
+
+//! Look up an InputClass by profile name (e.g. "index_controller", "vive_tracker").
+const InputClass *
+find_input_class(std::string_view profile_name);
 
 struct DeviceBuilder : public xrt::auxiliary::util::Pinned
 {
@@ -74,6 +85,11 @@ public:
 	//! The component handles that are attached to this device.
 	std::vector<vr::VRInputComponentHandle_t> handles;
 
+	//! Whether the physical device is currently connected (powered on),
+	//! kept up to date from the deviceIsConnected flag of pose updates.
+	//! Disconnected devices stay in the system but lose role assignment.
+	mutable std::atomic<bool> connected{true};
+
 	virtual ~Device();
 
 	xrt_input *
@@ -99,6 +115,10 @@ public:
 	xrt_result_t
 	get_battery_status(bool *out_present, bool *out_charging, float *out_charge);
 
+	//! Set the proprietary driver handle (used when a known device is re-added by the driver).
+	void
+	set_driver(vr::ITrackedDeviceServerDriver *new_driver);
+
 	//! Call with `devices_mut` held.
 	inline vr::VRInputComponentHandle_t
 	new_input_handle_locked()
@@ -117,6 +137,8 @@ protected:
 	std::vector<xrt_input> inputs_vec;
 	inline static xrt_pose chaperone = XRT_POSE_IDENTITY;
 	const InputClass *input_class{nullptr};
+	//! Index in @ref inputs_vec of the inactive hand tracking slot set_input_class() pre-allocated, if any.
+	std::optional<size_t> ht_placeholder_index;
 	std::string manufacturer;
 	std::string model;
 	std::atomic<time_duration_ns> vsync_to_photon_ns{0};
@@ -291,6 +313,10 @@ public:
 
 	xrt_result_t
 	notify_chirality(bool has_chirality, xrt_hand chirality);
+
+	//! Pre-initialize the haptic output so output_count is stable before IPC clients connect.
+	void
+	init_output();
 
 protected:
 	void

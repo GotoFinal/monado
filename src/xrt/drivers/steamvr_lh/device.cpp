@@ -56,14 +56,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(lh_emulate_hand, "LH_EMULATE_HAND", true)
 DEBUG_GET_ONCE_FLOAT_OPTION(lh_override_ipd, "LH_OVERRIDE_IPD_MM", -1.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(lh_standby_on_exit, "LH_STANDBY_ON_EXIT", false)
 
-// Each device will have its own input class.
-struct InputClass
-{
-	xrt_device_name name;
-	const std::vector<xrt_input_name> poses;
-	const std::unordered_map<std::string_view, xrt_input_name> non_poses;
-};
-
 namespace {
 using namespace std::string_view_literals;
 // From https://github.com/ValveSoftware/openvr/blob/master/docs/Driver_API_Documentation.md#bone-structure
@@ -287,6 +279,15 @@ bone_to_pose(const vr::VRBoneTransform_t &bone)
 }
 } // namespace
 
+const InputClass *
+find_input_class(std::string_view profile_name)
+{
+	auto it = controller_classes.find(profile_name);
+	if (it == controller_classes.end())
+		return nullptr;
+	return &it->second;
+}
+
 Property::Property(vr::PropertyTypeTag_t tag, void *buffer, uint32_t bufferSize)
 {
 	this->tag = tag;
@@ -335,6 +336,12 @@ ControllerDevice::ControllerDevice(vr::PropertyContainerHandle_t handle, const D
 Device::~Device()
 {
 	m_relation_history_destroy(&relation_hist);
+}
+
+void
+Device::set_driver(vr::ITrackedDeviceServerDriver *new_driver)
+{
+	this->driver = new_driver;
 }
 
 Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx), driver(builder.driver)
@@ -407,9 +414,13 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 void
 Device::set_input_class(const InputClass *input_class)
 {
-	// this should only be called once, or after clearing the inputs (see HmdDevice::set_hmd_class)
-	assert(inputs_vec.empty());
+	// This is only set up once, or again after clearing the inputs (see HmdDevice::set_hmd_class). Skip if
+	// already configured: pre-registered controllers get this called again during Activate.
+	if (!inputs_vec.empty()) {
+		return;
+	}
 	this->input_class = input_class;
+	this->ht_placeholder_index.reset();
 
 	// reserve to ensure our pointers don't get invalidated
 	inputs_vec.reserve(input_class->poses.size() + input_class->non_poses.size() + 1);
@@ -420,6 +431,19 @@ Device::set_input_class(const InputClass *input_class)
 		assert(inputs_vec.capacity() >= inputs_vec.size() + 1);
 		inputs_vec.push_back({true, 0, input, {}});
 		inputs_map.insert({path, &inputs_vec.back()});
+	}
+
+	// Pre-allocate an inactive hand tracking input slot so that input_count
+	// is stable before IPC clients connect. set_skeleton() will activate it
+	// with the correct hand when the skeleton data arrives. Trackers never
+	// get a skeleton, and the dead slot would make them get picked for the
+	// hand-tracking roles, so skip them. The same goes for the HMD, which since the upstream refactor also
+	// sets up its inputs here: it has no get_hand_tracking, so being picked as a hand-tracking source would
+	// make the service call a null function pointer.
+	if (debug_get_bool_option_lh_emulate_hand() && input_class->name != XRT_DEVICE_VIVE_TRACKER &&
+	    this->device_type != XRT_DEVICE_TYPE_HMD) {
+		this->ht_placeholder_index = inputs_vec.size();
+		inputs_vec.push_back({false, 0, XRT_INPUT_HT_CONFORMING_LEFT, {}});
 	}
 
 	this->inputs = inputs_vec.data();
@@ -530,14 +554,29 @@ ControllerDevice::set_skeleton(std::span<const vr::VRBoneTransform_t> bones,
 {
 	assert(bones.size() == eBone_Count);
 	generate_palm_pose_offset(bones, hand);
-	if (!is_simulated && debug_get_bool_option_lh_emulate_hand()) {
-		assert(inputs_vec.capacity() >= inputs_vec.size() + 1);
+	if (!is_simulated && debug_get_bool_option_lh_emulate_hand() && !has_hand_tracking) {
 		const xrt_input_name tracker_name =
 		    (hand == XRT_HAND_RIGHT) ? XRT_INPUT_HT_CONFORMING_RIGHT : XRT_INPUT_HT_CONFORMING_LEFT;
-		inputs_vec.push_back({true, 0, tracker_name, {}});
-		inputs_map.insert({path, &inputs_vec.back()});
-		this->input_count = inputs_vec.size();
-		has_hand_tracking = true;
+		if (ht_placeholder_index.has_value() && *ht_placeholder_index < inputs_vec.size()) {
+			// Update the placeholder slot pre-allocated by set_input_class()
+			// rather than pushing a new entry (which would change input_count
+			// and break IPC clients that cached the old count).
+			xrt_input &ht_input = inputs_vec[*ht_placeholder_index];
+			ht_input = {true, 0, tracker_name, {}};
+			inputs_map.insert({path, &ht_input});
+			has_hand_tracking = true;
+		} else if (inputs_vec.capacity() >= inputs_vec.size() + 1) {
+			// No placeholder (a tracker, or LH_EMULATE_HAND set up without one): upstream behaviour,
+			// append into the slot set_input_class() reserved so no pointers get invalidated.
+			inputs_vec.push_back({true, 0, tracker_name, {}});
+			inputs_map.insert({path, &inputs_vec.back()});
+			this->inputs = inputs_vec.data();
+			this->input_count = inputs_vec.size();
+			has_hand_tracking = true;
+		} else {
+			// Inputs not set up yet (no input class), growing the vector would invalidate inputs_map.
+			DEV_WARN("Skeleton for %s arrived before its inputs were set up, no hand tracking input", serial);
+		}
 	}
 }
 
@@ -692,10 +731,14 @@ Device::get_input_from_name(const std::string_view name)
 void
 ControllerDevice::set_haptic_handle(vr::VRInputComponentHandle_t handle)
 {
-	// this should only be set once
-	assert(output == nullptr);
 	DEV_DEBUG("setting haptic handle for %" PRIu64, handle);
 	haptic_handle = handle;
+
+	// Output may already be set up from pre-registration.
+	if (output != nullptr) {
+		return;
+	}
+
 	xrt_output_name name;
 	switch (this->name) {
 	case XRT_DEVICE_VIVE_WAND: {
@@ -720,6 +763,26 @@ ControllerDevice::set_haptic_handle(vr::VRInputComponentHandle_t handle)
 	}
 	}
 	output = std::make_unique<xrt_output>(xrt_output{name});
+	this->output_count = 1;
+	this->outputs = output.get();
+}
+
+void
+ControllerDevice::init_output()
+{
+	if (output != nullptr) {
+		return;
+	}
+
+	xrt_output_name oname;
+	switch (this->name) {
+	case XRT_DEVICE_VIVE_WAND: oname = XRT_OUTPUT_NAME_VIVE_HAPTIC; break;
+	case XRT_DEVICE_INDEX_CONTROLLER: oname = XRT_OUTPUT_NAME_INDEX_HAPTIC; break;
+	case XRT_DEVICE_FLIPVR: oname = XRT_OUTPUT_NAME_FLIPVR_HAPTIC; break;
+	case XRT_DEVICE_VIVE_TRACKER: oname = XRT_OUTPUT_NAME_VIVE_TRACKER_HAPTIC; break;
+	default: return;
+	}
+	output = std::make_unique<xrt_output>(xrt_output{oname});
 	this->output_count = 1;
 	this->outputs = output.get();
 }
@@ -985,8 +1048,13 @@ ControllerDevice::get_tracked_pose(xrt_input_name name, uint64_t at_timestamp_ns
 			return XRT_SUCCESS;
 		}
 		pose_offset = *palm_offsets[skeleton_hand];
-	} else {
+	} else if (input_class != nullptr) {
 		vive_poses_get_pose_offset(input_class->name, device_type, name, &pose_offset);
+	} else {
+		// The driver never told us what this is (e.g. its activation failed, it is published all the same
+		// and revived by a later re-add), so there is no pose offset to apply yet.
+		*out_relation = XRT_SPACE_RELATION_ZERO;
+		return XRT_SUCCESS;
 	}
 	xrt_relation_chain relchain = {};
 
@@ -1260,37 +1328,46 @@ operator|=(xrt_space_relation_flags &a, xrt_space_relation_flags b)
 void
 Device::update_pose(const vr::DriverPose_t &newPose) const
 {
+	// Track power state so role assignment can skip powered-off devices.
+	connected.store(newPose.deviceIsConnected, std::memory_order_relaxed);
+
+	/*
+	 * Keep the last good pose in the history when the device powers off or
+	 * the pose goes invalid: with sticky role assignment this makes
+	 * in-game hands freeze in place instead of being reported untracked
+	 * and snapping back to the body ("nap mode").
+	 */
+	if (!newPose.poseIsValid || !newPose.deviceIsConnected) {
+		return;
+	}
+
 	xrt_space_relation relation = {};
 
-	if (newPose.poseIsValid) {
-		// The pose is known to be valid but that alone is not enough to say whether the data comes from
-		// inference or if it represents actively tracked position and orientation data. Furthermore we avoid
-		// assumptions regarding the validity of time-derivatives until we know that they're based on tracked
-		// data. This is a conservative strategy that should reduce concerns regarding drift. see
-		// https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrSpaceLocationFlagBits.html
-		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
-		                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_VALID_BIT;
+	// The pose is known to be valid but that alone is not enough to say whether the data comes from
+	// inference or if it represents actively tracked position and orientation data. Furthermore we avoid
+	// assumptions regarding the validity of time-derivatives until we know that they're based on tracked
+	// data. This is a conservative strategy that should reduce concerns regarding drift. see
+	// https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrSpaceLocationFlagBits.html
+	relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+	                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_VALID_BIT;
 
-		switch (newPose.result) {
-		// see https://github.com/ValveSoftware/openvr/blob/master/docs/Driver_API_Documentation.md
-		case vr::TrackingResult_Running_OK:
-			// If the tracker is running ok then we have actively tracked 6DoF data
-			relation.relation_flags |=
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT |
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
-			break;
-		case vr::TrackingResult_Fallback_RotationOnly:
-		case vr::TrackingResult_Running_OutOfRange:
-			// If the tracking is degraded we should still be able to assume that we still have tracked 3DoF
-			// data
-			relation.relation_flags |=
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-			    xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
-			break;
-		default: break;
-		}
+	switch (newPose.result) {
+	// see https://github.com/ValveSoftware/openvr/blob/master/docs/Driver_API_Documentation.md
+	case vr::TrackingResult_Running_OK:
+		// If the tracker is running ok then we have actively tracked 6DoF data
+		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+		                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+		                           xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT |
+		                           xrt_space_relation_flags::XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
+		break;
+	case vr::TrackingResult_Fallback_RotationOnly:
+	case vr::TrackingResult_Running_OutOfRange:
+		// If the tracking is degraded we should still be able to assume that we still have tracked 3DoF
+		// data
+		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+		                           xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+		break;
+	default: break;
 	}
 
 	// The driver still outputs good pose data regardless of the pose results above
@@ -1709,7 +1786,14 @@ ControllerDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 			break;
 		}
 		case vr::TrackedControllerRole_OptOut: {
-			this->device_type = XRT_DEVICE_TYPE_GENERIC_TRACKER;
+			// Only set tracker type for actual tracker devices.
+			// Index/Vive controllers may receive OptOut when the
+			// proprietary driver can't determine handedness.
+			if (this->name == XRT_DEVICE_VIVE_TRACKER) {
+				this->device_type = XRT_DEVICE_TYPE_GENERIC_TRACKER;
+			} else {
+				this->device_type = XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER;
+			}
 			break;
 		}
 		default: {

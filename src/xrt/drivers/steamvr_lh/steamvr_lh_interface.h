@@ -9,6 +9,8 @@
 
 #include <xrt/xrt_results.h>
 
+#include <stdbool.h>
+
 #pragma once
 
 #ifdef __cplusplus
@@ -35,6 +37,42 @@ extern "C" {
  */
 enum xrt_result
 steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsysd);
+
+/*!
+ * Controller role assignment that follows the devices which are powered on,
+ * including ones hotplugged after @ref steamvr_lh_create_devices. The builder
+ * installs this as @ref xrt_system_devices::get_roles in place of the static
+ * roles. Devices not owned by this driver never get a role here.
+ *
+ * @ingroup drv_steamvr_lh
+ */
+xrt_result_t
+steamvr_lh_get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles);
+
+/*!
+ * Callback invoked when a device is hotplugged after
+ * @ref steamvr_lh_create_devices returned, right before it is appended to
+ * @ref xrt_system_devices::static_xdevs.
+ *
+ * @ingroup drv_steamvr_lh
+ */
+typedef void (*steamvr_lh_device_added_callback)(struct xrt_device *xdev, void *userdata);
+
+/*!
+ * Register a callback for hotplugged devices, used by the builder to add new
+ * devices to the space overseer. Must be called before any client connects,
+ * once the system that @ref steamvr_lh_create_devices filled is open.
+ * Hotplugged devices are only appended to @p xsysd while a callback is set;
+ * ones activated before that are appended by this call. Passing a NULL
+ * @p callback stops hotplug publishing (do so before the space overseer the
+ * callback uses is destroyed).
+ *
+ * @ingroup drv_steamvr_lh
+ */
+void
+steamvr_lh_set_device_added_callback(struct xrt_system_devices *xsysd,
+                                     steamvr_lh_device_added_callback callback,
+                                     void *userdata);
 
 
 #ifdef __cplusplus

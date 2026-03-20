@@ -17,6 +17,7 @@
 #include "b_io_cache.h"
 #include "b_io_cache.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -33,10 +34,23 @@ DEBUG_GET_ONCE_LOG_OPTION(io_cache_log, "B_IO_CACHE_LOG", U_LOGGING_INFO)
 
 namespace {
 
+/*!
+ * Number of slots in use in @p xsysd. Drivers that support hotplug (steamvr_lh)
+ * append devices at runtime: they fill the slot before publishing the new
+ * count, so load the count once with acquire and only look at slots below it.
+ */
+static uint32_t
+load_xdev_count(xrt_system_devices *xsysd)
+{
+	const size_t count = std::atomic_ref<size_t>(xsysd->static_xdev_count).load(std::memory_order_acquire);
+	return count > XRT_SYSTEM_MAX_DEVICES ? XRT_SYSTEM_MAX_DEVICES : (uint32_t)count;
+}
+
 static xrt_device *
 resolve_xdev(xrt_system_devices *xsysd, xrt_device_id id)
 {
-	for (uint32_t i = 0; i < xsysd->static_xdev_count; i++) {
+	const uint32_t xdev_count = load_xdev_count(xsysd);
+	for (uint32_t i = 0; i < xdev_count; i++) {
 		xrt_device *xdev = xsysd->static_xdevs[i];
 		if (xdev != nullptr && xdev->id.val == id.val) {
 			return xdev;
@@ -44,6 +58,18 @@ resolve_xdev(xrt_system_devices *xsysd, xrt_device_id id)
 	}
 
 	return nullptr;
+}
+
+/*!
+ * The layout generation: changes when the roles change, and when a device is
+ * appended (hotplug), so readers holding an older layout are told it is stale
+ * instead of failing on the input/output count check. The device list only
+ * grows, so putting the count in the top bits keeps it increasing.
+ */
+static uint64_t
+make_generation(uint64_t roles_generation_id, uint32_t xdev_count)
+{
+	return ((uint64_t)xdev_count << 48) | (roles_generation_id & ((UINT64_C(1) << 48) - 1));
 }
 
 static xrt_result_t
@@ -72,7 +98,8 @@ xrt_result_t
 IoCache::getInfo(xrt_io_cache_info *out_info)
 {
 	assert(out_info != nullptr);
-	assert(mSystemDevices->static_xdev_count <= XRT_SYSTEM_MAX_DEVICES);
+
+	const uint32_t xdev_count = load_xdev_count(mSystemDevices);
 
 	*out_info = {
 	    .generation_id = 0,
@@ -99,7 +126,7 @@ IoCache::getInfo(xrt_io_cache_info *out_info)
 	uint32_t total_inputs = 0;
 	uint32_t total_outputs = 0;
 
-	for (uint32_t i = 0; i < mSystemDevices->static_xdev_count; i++) {
+	for (uint32_t i = 0; i < xdev_count; i++) {
 		xrt_device *xdev = mSystemDevices->static_xdevs[i];
 		if (xdev == nullptr) {
 			continue;
@@ -129,9 +156,9 @@ IoCache::getInfo(xrt_io_cache_info *out_info)
 
 	/*
 	 * The controller role assignment (and the cache generation) tracks the
-	 * static system devices; the device layout above never changes for this
-	 * implementation, so a role change is the only thing that bumps the
-	 * generation.
+	 * static system devices; the layout above only changes when a device is
+	 * hotplugged (appended), so the generation follows the roles and the
+	 * device count, see make_generation.
 	 */
 	xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
 	xrt_result_t xret = xrt_system_devices_get_roles(mSystemDevices, &roles);
@@ -140,7 +167,7 @@ IoCache::getInfo(xrt_io_cache_info *out_info)
 		return xret;
 	}
 
-	out_info->generation_id = roles.generation_id;
+	out_info->generation_id = make_generation(roles.generation_id, xdev_count);
 
 	if (roles.left >= 0 && roles.left < (int32_t)XRT_SYSTEM_MAX_DEVICES) {
 		out_info->left = static_to_cache[roles.left];
@@ -192,7 +219,8 @@ IoCache::read(uint64_t generation_id,
 		return roles_ret;
 	}
 
-	if (generation_id != roles.generation_id) {
+	const uint32_t xdev_count = load_xdev_count(mSystemDevices);
+	if (generation_id != make_generation(roles.generation_id, xdev_count)) {
 		*out_stale = true;
 		return XRT_SUCCESS;
 	}
@@ -200,7 +228,7 @@ IoCache::read(uint64_t generation_id,
 	uint32_t total_inputs = 0;
 	uint32_t total_outputs = 0;
 
-	for (uint32_t i = 0; i < mSystemDevices->static_xdev_count; i++) {
+	for (uint32_t i = 0; i < xdev_count; i++) {
 		xrt_device *xdev = mSystemDevices->static_xdevs[i];
 		if (xdev == nullptr) {
 			continue;
@@ -217,7 +245,7 @@ IoCache::read(uint64_t generation_id,
 	uint32_t first_input = 0;
 	uint32_t first_output = 0;
 
-	for (uint32_t i = 0; i < mSystemDevices->static_xdev_count; i++) {
+	for (uint32_t i = 0; i < xdev_count; i++) {
 		xrt_device *xdev = mSystemDevices->static_xdevs[i];
 		if (xdev == nullptr) {
 			continue;

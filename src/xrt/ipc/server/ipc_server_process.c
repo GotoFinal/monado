@@ -226,27 +226,9 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 	 * Loop over all of the devices to pre-populate the device IDs,
 	 * this also populates the tracking origins.
 	 */
-	for (size_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
-		struct xrt_device *xdev = s->xsysd->static_xdevs[i];
-		if (xdev == NULL) {
-			continue;
-		}
-
-		// Populate the tracking origin.
-		uint32_t tracking_origin_ipc_id = 0;
-		xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
-		if (xret != XRT_SUCCESS) {
-			IPC_ERROR(s, "Failed to get/add tracking origin IPC ID for: '%s'", xdev->tracking_origin->name);
-			continue;
-		}
-
-		// Assign a per-client slot index for IPC lookups (not xrt_device::id).
-		uint32_t device_id = 0;
-		xret = ipc_server_objects_get_xdev_id_or_add(ics, xdev, &device_id);
-		if (xret != XRT_SUCCESS) {
-			IPC_ERROR(s, "Failed to get/add device ID for: '%s'", xdev->str);
-			continue;
-		}
+	xret = ipc_server_objects_register_xsysd_devices(ics, NULL);
+	if (xret != XRT_SUCCESS) {
+		IPC_ERROR(s, "Failed to register devices for client");
 	}
 
 	// Setup the HMD
@@ -852,6 +834,7 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 		if (available) {
 			xret = xrt_instance_create_system(s->xinst, &s->xsys, &s->xsysd, &s->xso, &s->xsysc);
 			IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create_system", error);
+
 		}
 	}
 

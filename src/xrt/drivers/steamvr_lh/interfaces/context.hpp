@@ -16,6 +16,8 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <thread>
 
 #include "openvr_driver.h"
@@ -28,6 +30,7 @@
 #include "blockqueue.hpp"
 #include "paths.hpp"
 
+#include "xrt/xrt_system.h"
 #include "xrt/xrt_tracking.h"
 
 struct xrt_input;
@@ -63,6 +66,22 @@ public:
 		std::unordered_map<vr::VRInputComponentHandle_t, ControllerDevice *> skeleton_to_controller;
 	} input;
 
+	/*
+	 * Controller roles follow the devices that are powered on, see get_roles().
+	 * get_roles is called with a fresh zeroed struct every time (the IPC
+	 * handler does not carry previous state), so change detection and the
+	 * generation counter live here. Locked by `roles_mutex`.
+	 */
+	std::mutex roles_mutex;
+	xrt_system_roles cached_roles = XRT_SYSTEM_ROLES_INIT;
+
+	xrt_result_t
+	get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles);
+
+	//! The device behind @p xdev if it is one of ours, else null. Call with `devices_mut` held.
+	Device *
+	device_from_xdev_locked(struct xrt_device *xdev);
+
 private:
 	Resources resources;
 	IOBuffer iobuf;
@@ -82,6 +101,30 @@ private:
 	size_t events_tail{0};
 	std::mutex event_queue_mut;
 	std::condition_variable event_popped;
+
+	//! Device additions queued by TrackedDeviceAdded, which may be called
+	//! from the lighthouse driver's background threads. Processed on the
+	//! frame thread to avoid data races on shared maps.
+	struct PendingAddition
+	{
+		std::string serial;
+		vr::ITrackedDeviceServerDriver *driver;
+	};
+	std::vector<PendingAddition> pending_additions;
+	std::mutex pending_addition_mut;
+
+	void
+	process_pending_additions();
+
+	void
+	activate_pending(const PendingAddition &pa);
+
+public:
+	//! Call with `devices_mut` held.
+	void
+	append_to_xsysd_locked(struct xrt_device *xdev);
+
+private:
 
 	Device *
 	prop_container_to_device(vr::PropertyContainerHandle_t handle);
@@ -108,7 +151,27 @@ public:
 	std::mutex devices_mut{};
 	class HmdDevice *hmd{nullptr};
 	class ControllerDevice *controller[16]{nullptr};
-
+	/*!
+	 * The system we publish hotplugged devices to (`devices_mut`). Only set while the builder has a device
+	 * added callback installed, see @ref steamvr_lh_set_device_added_callback: before that the builder is
+	 * still filling xsysd itself and has no space overseer, and once the overseer is going away there is
+	 * nothing left to add the devices to.
+	 */
+	struct xrt_system_devices *xsysd{nullptr};
+	/*!
+	 * Controllers activated after setup while no xsysd was set (`devices_mut`), published as soon as
+	 * the builder installs its callback.
+	 */
+	std::vector<class ControllerDevice *> unpublished;
+	//! Set when the builder stops hotplug for teardown (`devices_mut`): no new devices are created after
+	//! that, they would keep the context (and the lighthouse driver) alive past the system.
+	bool hotplug_closed{false};
+	//! Invoked for devices hotplugged after boot, before they are appended
+	//! to xsysd (the builder uses it to add them to the space overseer).
+	void (*device_added_cb)(struct xrt_device *xdev, void *userdata){nullptr};
+	void *device_added_ud{nullptr};
+	//! True until steamvr_lh_create_devices has assembled xsysd. Devices that
+	//! show up during setup extend the discovery wait; later ones are hotplugs.
 	bool in_setup{true};
 	const u_logging_level log_level;
 
@@ -121,7 +184,8 @@ public:
 private:
 	std::condition_variable discover_cv;
 	std::chrono::steady_clock::time_point discover_end_time;
-	//! Devices published to `hmd`/`controller` that the driver has not finished activating (`devices_mut`).
+	//! Devices the driver has not finished activating: HMDs set up in TrackedDeviceAdded and controllers
+	//! queued for the frame thread, which counts them down once activated (`devices_mut`).
 	size_t devices_in_setup{0};
 	std::atomic<bool> frame_thread_run;
 	std::binary_semaphore frame_thread_event{0};

@@ -97,6 +97,14 @@ DEBUG_GET_ONCE_FLOAT_OPTION(lh_stick_deadzone, "LH_STICK_DEADZONE", 0)
 static constexpr size_t MAX_CONTROLLERS = 16;
 
 
+/*
+ * The lighthouse driver is a process singleton (one driver_lighthouse.so, with
+ * the working directory moved into its config folder), so one context serves
+ * the C entry points at the end of this file. The devices own it; this only
+ * observes.
+ */
+std::weak_ptr<Context> g_context;
+
 // ~/.steam/root is a symlink to where the Steam root is
 const std::string STEAM_INSTALL_DIR = std::string(getenv("HOME")) + "/.steam/root";
 constexpr auto STEAMVR_APPID = "250820";
@@ -173,6 +181,10 @@ Context::create(const std::string &steam_install,
 			// SteamVR calls `RunFrame()` approximately every 10.1ms
 			const std::chrono::time_point<std::chrono::steady_clock> next =
 			    std::chrono::steady_clock::now() + 10ms;
+			// Create/activate any queued devices on this frame thread, so
+			// Activate() callbacks don't race with the Update* callbacks
+			// that RunFrame() triggers below (see process_pending_additions).
+			ctx->process_pending_additions();
 			for (vr::IServerTrackedDeviceProvider *const &provider : ctx->providers)
 				provider->RunFrame();
 			ctx->frame_thread_event.try_acquire_until(next);
@@ -330,42 +342,127 @@ Context::setup_hmd(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 bool
 Context::setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 {
+	// Defer creation to the frame thread: TrackedDeviceAdded may be called
+	// from the lighthouse driver's background threads, and activating there
+	// would have the Activate() callbacks race the Update* callbacks that
+	// RunFrame() triggers (see process_pending_additions).
+	{
+		std::lock_guard lk(pending_addition_mut);
+		pending_additions.push_back({serial, driver});
+	}
+
+	// Handed to the frame thread: discovery stays open until it has activated the device.
+	{
+		std::lock_guard lk(this->devices_mut);
+		this->devices_in_setup++;
+	}
+
+	return true;
+}
+
+void
+Context::process_pending_additions()
+{
+	std::vector<PendingAddition> to_add;
+	{
+		std::lock_guard lk(pending_addition_mut);
+		to_add.swap(pending_additions);
+	}
+
+	for (const PendingAddition &pa : to_add) {
+		activate_pending(pa);
+
+		{
+			std::lock_guard lk(this->devices_mut);
+			this->devices_in_setup--;
+		}
+		this->discover_cv.notify_all();
+	}
+}
+
+void
+Context::activate_pending(const PendingAddition &pa)
+{
 	size_t device_idx = 0;
 	ControllerDevice *device = nullptr;
+	bool readded = false;
 
 	{
 		std::lock_guard lk(this->devices_mut);
 
-		// Find the first available slot for a new controller
+		// Re-add of a known device (e.g. dongle reconnect): reuse its slot.
 		for (; device_idx < MAX_CONTROLLERS; ++device_idx) {
-			if (!controller[device_idx])
+			if (controller[device_idx] &&
+			    std::strcmp(controller[device_idx]->serial, pa.serial.c_str()) == 0) {
 				break;
+			}
 		}
 
-		// Check if we've exceeded the maximum number of controllers
-		if (device_idx == MAX_CONTROLLERS) {
-			CTX_WARN("Attempted to activate more than %zu controllers - this is unsupported",
-			         MAX_CONTROLLERS);
-			return false;
-		}
+		if (device_idx != MAX_CONTROLLERS) {
+			CTX_INFO("Device %s re-added, reactivating at slot %zu", pa.serial.c_str(), device_idx);
+			device = controller[device_idx];
+			device->set_driver(pa.driver);
+			readded = true;
+		} else if (hotplug_closed) {
+			CTX_INFO("Not creating device %s, the system is being torn down", pa.serial.c_str());
+			return;
+		} else {
+			// Find the first available slot for a new controller
+			for (device_idx = 0; device_idx < MAX_CONTROLLERS; ++device_idx) {
+				if (!controller[device_idx])
+					break;
+			}
 
-		// Create the new controller and claim its slot before activating it: the driver writes its
-		// properties and creates its input components from within Activate, and those callbacks have to
-		// be able to find it.
-		device = new ControllerDevice(
-		    device_idx + 1, DeviceBuilder{this->shared_from_this(), driver, serial, STEAM_INSTALL_DIR});
-		controller[device_idx] = device;
+			// Check if we've exceeded the maximum number of controllers
+			if (device_idx == MAX_CONTROLLERS) {
+				CTX_WARN("Attempted to activate more than %zu controllers - this is unsupported",
+				         MAX_CONTROLLERS);
+				return;
+			}
+
+			// Create the new controller and claim its slot before activating it: the driver writes
+			// its properties and creates its input components from within Activate, and those
+			// callbacks have to be able to find it.
+			device =
+			    new ControllerDevice(device_idx + 1, DeviceBuilder{this->shared_from_this(), pa.driver,
+			                                                       pa.serial.c_str(), STEAM_INSTALL_DIR});
+			controller[device_idx] = device;
+		}
 	}
 
 	// Never call into the driver with `devices_mut` held: it takes its own locks here, and calls back into
 	// us (WritePropertyBatch, TrackedDevicePoseUpdated, ...) from its own threads while holding them.
-	vr::EVRInitError err = driver->Activate(device_idx + 1);
-	if (err != vr::VRInitError_None) {
-		CTX_ERR("Activating controller failed: error %u", err);
-		return false;
+	vr::EVRInitError err = pa.driver->Activate(device_idx + 1);
+
+	if (readded) {
+		if (err != vr::VRInitError_None) {
+			CTX_ERR("Reactivating controller %s failed: error %u", pa.serial.c_str(), err);
+			return;
+		}
+		device->connected = true;
+		return;
 	}
 
-	return true;
+	if (err != vr::VRInitError_None) {
+		// Published all the same, like a device that fails during boot: it is
+		// torn down with the system, and a later re-add revives it in place.
+		// Until then it reports disconnected and never gets a role.
+		CTX_ERR("Activating controller %s failed: error %u", pa.serial.c_str(), err);
+		device->connected = false;
+	}
+
+	// Until steamvr_lh_create_devices has assembled the system it picks the
+	// device up from controller[]; after that this is a hotplug and we publish
+	// it ourselves.
+	std::lock_guard lk(this->devices_mut);
+	if (xsysd != nullptr) {
+		CTX_INFO("Hotplugged device %s at slot %zu", pa.serial.c_str(), device_idx);
+		append_to_xsysd_locked(device);
+	} else if (!in_setup) {
+		// Setup is over but the builder has not installed its callback yet (or is tearing down):
+		// published from steamvr_lh_set_device_added_callback.
+		unpublished.push_back(device);
+	}
 }
 
 void
@@ -391,6 +488,32 @@ Context::wait_for_discover()
 }
 
 void
+Context::append_to_xsysd_locked(struct xrt_device *xdev)
+{
+	uint32_t count = xsysd->static_xdev_count;
+	for (uint32_t i = 0; i < count; i++) {
+		if (xsysd->static_xdevs[i] == xdev) {
+			return; // Already published by steamvr_lh_create_devices.
+		}
+	}
+	if (count >= XRT_SYSTEM_MAX_DEVICES) {
+		CTX_WARN("Out of device slots, not exposing %s", xdev->str);
+		return;
+	}
+
+	// Let the owner add the device to the space overseer first, so poses
+	// can be located as soon as the device is visible.
+	if (device_added_cb != nullptr) {
+		device_added_cb(xdev, device_added_ud);
+	}
+
+	// Fill the slot, then publish it: IPC per-client threads read the
+	// count before the slots, so they never see an empty published slot.
+	xsysd->static_xdevs[count] = xdev;
+	__atomic_store_n(&xsysd->static_xdev_count, count + 1, __ATOMIC_RELEASE);
+}
+
+void
 Context::extend_discover()
 {
 	// Only ever push the deadline out - a device showing up must not cut `LH_DISCOVER_WAIT_MS` short.
@@ -398,8 +521,6 @@ Context::extend_discover()
 	    std::max(this->discover_end_time, std::chrono::steady_clock::now() + std::chrono::milliseconds(2000));
 	this->discover_cv.notify_all();
 }
-
-
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 bool
@@ -410,14 +531,20 @@ Context::TrackedDeviceAdded(const char *pchDeviceSerialNumber,
 	{
 		std::lock_guard lk(this->devices_mut);
 
-		if (!this->in_setup) {
-			// devices appearing after setup are not added to xrt_system_devices and would be leaked on
-			// exit
-			CTX_WARN("Cannot add device after setup; consider increasing LH_DISCOVER_WAIT_MS");
+		if (this->in_setup) {
+			// Boot: keep the discovery window open a little longer for every
+			// device that shows up, so late controllers still make the cut.
+			this->extend_discover();
+		} else if (eDeviceClass == vr::TrackedDeviceClass_HMD) {
+			// Only controllers and trackers are hotpluggable: setup_hmd would replace `hmd` with a
+			// device that is never published, leaving the one the compositor uses without poses.
+			CTX_WARN("Ignoring HMD %s added after setup, only controllers and trackers can be hotplugged",
+			         pchDeviceSerialNumber);
 			return false;
 		}
-
-		this->extend_discover();
+		// Unlike upstream, devices appearing after setup are welcome: the frame
+		// thread creates them and publishes them to xrt_system_devices itself
+		// (see process_pending_additions).
 
 		// The setup below runs without `devices_mut` held, and publishes the device before the driver has
 		// finished activating it - keep discovery from ending in the middle of that.
@@ -483,7 +610,9 @@ Context::TrackedDevicePoseUpdated(uint32_t unWhichDevice, const vr::DriverPose_t
 		dev = static_cast<Device *>(this->controller[unWhichDevice - 1]);
 	}
 
-	// This means the device was destroyed by Monado after we created it.
+	// The slot is empty: Monado destroyed the device, or the frame thread has
+	// not created a hotplugged one yet (the driver's threads can send poses
+	// for it before that).
 	if (dev == nullptr) {
 		return;
 	}
@@ -654,7 +783,12 @@ Context::update_component_common_locked(vr::VRInputComponentHandle_t handle, dou
 	xrt_input *input{nullptr};
 
 	if (handle != vr::k_ulInvalidInputComponentHandle) {
-		input = this->input.handle_to_input[handle];
+		// A destroyed device's handles are gone from the table, haptic handles map to no input.
+		auto it = this->input.handle_to_input.find(handle);
+		if (it == this->input.handle_to_input.end() || it->second == nullptr) {
+			return nullptr;
+		}
+		input = it->second;
 		input->active = true;
 		input->timestamp = os_monotonic_get_ns() + time_s_to_ns(offset);
 	}
@@ -986,6 +1120,143 @@ Context::Log(const char *pchLogMessage)
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+Device *
+Context::device_from_xdev_locked(struct xrt_device *xdev)
+{
+	if (xdev == nullptr) {
+		return nullptr;
+	}
+	if (this->hmd != nullptr && xdev == this->hmd) {
+		return this->hmd;
+	}
+	for (ControllerDevice *controller : this->controller) {
+		if (controller != nullptr && xdev == controller) {
+			return controller;
+		}
+	}
+	return nullptr;
+}
+
+xrt_result_t
+Context::get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
+{
+	int head, eyes, face, left, right, gamepad;
+
+	// Devices can be appended concurrently from the frame thread: the count
+	// is published after the slot is filled, so load it once with acquire.
+	uint32_t count = __atomic_load_n(&xsysd->static_xdev_count, __ATOMIC_ACQUIRE);
+	if (count > XRT_SYSTEM_MAX_DEVICES) {
+		count = XRT_SYSTEM_MAX_DEVICES;
+	}
+
+	/*
+	 * Only consider devices this driver owns and that are currently
+	 * powered on. The builder may have appended foreign devices, which
+	 * must not be cast to Device and never get a role here.
+	 */
+	struct xrt_device *candidates[XRT_SYSTEM_MAX_DEVICES] = {};
+	{
+		std::lock_guard lk(this->devices_mut);
+		for (uint32_t i = 0; i < count; i++) {
+			Device *dev = device_from_xdev_locked(xsysd->static_xdevs[i]);
+			if (dev != nullptr && dev->connected.load(std::memory_order_relaxed)) {
+				candidates[i] = dev;
+			}
+		}
+	}
+
+	u_device_assign_xdev_roles(candidates, count, &head, &eyes, &face, &left, &right, &gamepad);
+
+	std::lock_guard lk(roles_mutex);
+
+	/*
+	 * Sticky roles: a powered-off device keeps its role until some
+	 * connected device can actually take it over. In-game hands freeze in
+	 * place instead of snapping back to the body, matching what users of
+	 * this fork are used to.
+	 */
+	if (left == XRT_DEVICE_ROLE_UNASSIGNED && cached_roles.left != XRT_DEVICE_ROLE_UNASSIGNED &&
+	    cached_roles.left < (int32_t)count) {
+		left = cached_roles.left;
+	}
+	if (right == XRT_DEVICE_ROLE_UNASSIGNED && cached_roles.right != XRT_DEVICE_ROLE_UNASSIGNED &&
+	    cached_roles.right < (int32_t)count) {
+		right = cached_roles.right;
+	}
+
+	if (left != cached_roles.left || right != cached_roles.right || gamepad != cached_roles.gamepad) {
+		CTX_INFO("Controller roles changed: left=%d right=%d gamepad=%d", left, right, gamepad);
+
+		cached_roles.generation_id++;
+
+		cached_roles.left = left;
+		cached_roles.right = right;
+		cached_roles.gamepad = gamepad;
+
+		cached_roles.left_profile =
+		    left != XRT_DEVICE_ROLE_UNASSIGNED ? xsysd->static_xdevs[left]->name : XRT_DEVICE_INVALID;
+		cached_roles.right_profile =
+		    right != XRT_DEVICE_ROLE_UNASSIGNED ? xsysd->static_xdevs[right]->name : XRT_DEVICE_INVALID;
+		cached_roles.gamepad_profile =
+		    gamepad != XRT_DEVICE_ROLE_UNASSIGNED ? xsysd->static_xdevs[gamepad]->name : XRT_DEVICE_INVALID;
+
+		// Tell the devices which hand they are now, as b_system_devices does for the boot roles.
+		if (left != XRT_DEVICE_ROLE_UNASSIGNED && xsysd->static_xdevs[left]->supported.notify_chirality) {
+			xrt_device_notify_chirality(xsysd->static_xdevs[left], true, XRT_HAND_LEFT);
+		}
+		if (right != XRT_DEVICE_ROLE_UNASSIGNED && xsysd->static_xdevs[right]->supported.notify_chirality) {
+			xrt_device_notify_chirality(xsysd->static_xdevs[right], true, XRT_HAND_RIGHT);
+		}
+	}
+
+	*out_roles = cached_roles;
+
+	return XRT_SUCCESS;
+}
+
+extern "C" xrt_result_t
+steamvr_lh_get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
+{
+	std::shared_ptr<Context> ctx = g_context.lock();
+	if (ctx == nullptr) {
+		// No system has been created (yet, or any more).
+		return XRT_ERROR_DEVICE_CREATION_FAILED;
+	}
+
+	return ctx->get_roles(xsysd, out_roles);
+}
+
+extern "C" void
+steamvr_lh_set_device_added_callback(struct xrt_system_devices *xsysd,
+                                     steamvr_lh_device_added_callback callback,
+                                     void *userdata)
+{
+	std::shared_ptr<Context> ctx = g_context.lock();
+	if (ctx == nullptr) {
+		return;
+	}
+
+	std::lock_guard lk(ctx->devices_mut);
+	ctx->device_added_cb = callback;
+	ctx->device_added_ud = userdata;
+
+	if (callback == nullptr) {
+		// Teardown: stop publishing, the space overseer the callback feeds is going away.
+		ctx->xsysd = nullptr;
+		ctx->hotplug_closed = true;
+		return;
+	}
+
+	// Only now hotplugs can be published: the builder has finished filling xsysd, and the callback
+	// can add them to the space overseer.
+	ctx->xsysd = xsysd;
+	for (ControllerDevice *device : ctx->unpublished) {
+		U_LOG_IFL_I(ctx->log_level, "Hotplugged device %s (activated during setup)", device->serial);
+		ctx->append_to_xsysd_locked(device);
+	}
+	ctx->unpublished.clear();
+}
+
 extern "C" enum xrt_result
 steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsysd)
 {
@@ -1097,6 +1368,14 @@ steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsys
 			xsysd->static_xdevs[xsysd->static_xdev_count++] = ctx->controller[i];
 		}
 	}
+
+	// The frame thread publishes devices hotplugged after boot once the builder
+	// hands us xsysd again, see steamvr_lh_set_device_added_callback.
+
+	// Valid generations start at 1 (clients cache starting from 0).
+	ctx->cached_roles.generation_id = 1;
+
+	g_context = ctx;
 
 	return xrt_result::XRT_SUCCESS;
 }

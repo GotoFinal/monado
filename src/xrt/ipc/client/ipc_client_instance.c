@@ -173,44 +173,9 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 
 	struct xrt_system_devices *xsysd = &icsd->base.base;
 
-	// Query the server for the list of devices
-	struct ipc_device_list device_list = {0};
-	xret = ipc_call_system_devices_get_list(&ii->ipc_c, &device_list);
-	IPC_CHK_WITH_GOTO(&ii->ipc_c, xret, "ipc_call_system_devices_get_list", err_destroy);
-
-	/*
-	 * static_xdevs on the server is always compacted (contiguous
-	 * 0..device_count - 1), and role indices in shared memory (ism->roles)
-	 * as well as get_roles index directly into static_xdevs[]. Do not
-	 * compact or shift indices on failure; abort system creation instead.
-	 */
-	if (device_list.device_count > ARRAY_SIZE(xsysd->static_xdevs)) {
-		IPC_ERROR(&ii->ipc_c, "Server returned too many devices (%u > %zu)", device_list.device_count,
-		          ARRAY_SIZE(xsysd->static_xdevs));
-		xret = XRT_ERROR_IPC_FAILURE;
-		goto err_destroy;
-	}
-
-	// Create client devices for each device in the list.
-	struct ipc_client_tracking_origin_manager *ictom = &icsd->tracking_origin_manager;
-	for (uint32_t i = 0; i < device_list.device_count; i++) {
-		struct ipc_device_list_entry *entry = &device_list.devices[i];
-
-		// Create the appropriate device type.
-		if (entry->device_type == XRT_DEVICE_TYPE_HMD) {
-			xsysd->static_xdevs[i] = ipc_client_hmd_create(&ii->ipc_c, ictom, entry->id);
-		} else {
-			xsysd->static_xdevs[i] = ipc_client_device_create(&ii->ipc_c, ictom, entry->id);
-		}
-
-		// Fail system creation if any device fails to avoid shifting indices.
-		if (xsysd->static_xdevs[i] == NULL) {
-			IPC_ERROR(&ii->ipc_c, "Failed to create device %u", i);
-			xret = XRT_ERROR_IPC_FAILURE;
-			goto err_destroy;
-		}
-	}
-	xsysd->static_xdev_count = device_list.device_count;
+	// Query the server for the list of devices and create client proxies.
+	xret = ipc_client_system_devices_refresh(icsd);
+	IPC_CHK_WITH_GOTO(&ii->ipc_c, xret, "ipc_client_system_devices_refresh", err_destroy);
 
 #define SET_ROLE(ROLE)                                                                                                 \
 	do {                                                                                                           \
@@ -223,12 +188,11 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 	SET_ROLE(eyes);
 	SET_ROLE(face);
 	SET_ROLE(body);
-	SET_ROLE(hand_tracking.unobstructed.left);
-	SET_ROLE(hand_tracking.unobstructed.right);
-	SET_ROLE(hand_tracking.conforming.left);
-	SET_ROLE(hand_tracking.conforming.right);
 
 #undef SET_ROLE
+
+	// Kept up to date from get_roles too, hand-tracking devices can be hotplugged.
+	ipc_client_system_devices_update_hand_tracking_roles(icsd);
 
 	// Computed by the service, don't recompute it here.
 	xsysd->supported = ii->ipc_c.ism->supported;

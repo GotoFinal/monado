@@ -55,6 +55,16 @@ oxr_xrCreateHandTrackerEXT(XrSession session,
 	}
 
 	if (!oxr_system_get_hand_tracking_support(&log, sess->sys->inst)) {
+		/*
+		 * The hand-tracking roles are refreshed when the roles are fetched
+		 * (every xrSyncActions), a device hotplugged since may not be in
+		 * them yet: fetch them once more before giving up.
+		 */
+		struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+		(void)xrt_system_devices_get_roles(sess->sys->xsysd, &roles);
+	}
+
+	if (!oxr_system_get_hand_tracking_support(&log, sess->sys->inst)) {
 		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED, "System does not support hand tracking");
 	}
 
