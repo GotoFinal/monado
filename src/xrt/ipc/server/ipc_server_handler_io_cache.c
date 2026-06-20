@@ -205,7 +205,27 @@ ipc_handle_io_cache_create_space(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	return ipc_server_objects_get_xspc_id_or_add(ics, xs, out_space_id);
+	xret = ipc_server_objects_get_xspc_id_or_add(ics, xs, out_space_id);
+
+	// Tracking the space grabs its own reference (like space_create_pose), drop the one from creation.
+	xrt_space_reference(&xs, NULL);
+
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+
+	// Controller freeze: OpenXR action pose spaces are created here, tag them like space_create_pose does.
+	struct xrt_device *xdev = NULL;
+	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
+		struct xrt_device *candidate = ics->objects.xdevs[i];
+		if (candidate != NULL && candidate->id.val == device_id->val) {
+			xdev = candidate;
+			break;
+		}
+	}
+	ipc_server_tag_controller_pose_space(ics, *out_space_id, xdev, name);
+
+	return XRT_SUCCESS;
 }
 
 xrt_result_t

@@ -342,6 +342,14 @@ ipc_server_objects_get_xspc_id_or_add(volatile struct ipc_client_state *ics, str
 		if (ics->xspcs[index] == NULL) {
 			struct xrt_space **xspc_ptr = (struct xrt_space **)&ics->xspcs[index];
 			xrt_space_reference(xspc_ptr, xspc);
+
+			/*
+			 * A fresh slot is not a frozen controller space until the pose
+			 * space creation tags it, whichever path created this space.
+			 */
+			ics->space_is_controller_pose[index] = false;
+			ics->space_freeze_epoch[index] = 0;
+
 			*out_id = index;
 			return XRT_SUCCESS;
 		}
@@ -366,6 +374,9 @@ ipc_server_objects_destroy_xspc(volatile struct ipc_client_state *ics, uint32_t 
 
 	struct xrt_space **xspc_ptr = (struct xrt_space **)&ics->xspcs[id];
 	xrt_space_reference(xspc_ptr, NULL);
+
+	ics->space_is_controller_pose[id] = false;
+	ics->space_freeze_epoch[id] = 0;
 
 	return XRT_SUCCESS;
 }

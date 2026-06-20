@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 8
+#define MND_API_VERSION_MINOR 9
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -465,6 +465,25 @@ mnd_root_set_client_recommended_view_config(mnd_root_t *root,
  */
 mnd_result_t
 mnd_root_get_client_property_bool(mnd_root_t *root, uint32_t client_id, mnd_property_t prop, bool *out_bool);
+
+/*!
+ * Freeze (or unfreeze) the hand-controller poses delivered to the given client,
+ * holding the hands at their last position. The same controllers keep tracking
+ * live in every other client (overlays, other apps), so e.g. VRChat hands can be
+ * pinned in place while a WayVR menu stays usable.
+ *
+ * Supported in version 1.8 and above.
+ *
+ * @param root      The libmonado state.
+ * @param client_id ID of the client to freeze controllers for.
+ * @param freeze    True to hold the hands still, false to resume live tracking.
+ *
+ * @pre Called @ref mnd_root_update_client_list at least once
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_set_client_controller_freeze(mnd_root_t *root, uint32_t client_id, bool freeze);
 
 /*!
  * Get the number of devices
