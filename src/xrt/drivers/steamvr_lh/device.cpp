@@ -358,12 +358,14 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 	this->supported.force_feedback = false;
 	this->supported.form_factor_check = false;
 	this->supported.battery_status = true;
+	this->supported.tracking_state = true;
 	this->supported.brightness_control = true;
 
 	this->xrt_device::update_inputs = u_device_noop_update_inputs;
 #define SETUP_MEMBER_FUNC(name) this->xrt_device::name = &device_bouncer<Device, &Device::name>
 	SETUP_MEMBER_FUNC(get_tracked_pose);
 	SETUP_MEMBER_FUNC(get_battery_status);
+	SETUP_MEMBER_FUNC(get_tracking_state);
 #undef SETUP_MEMBER_FUNC
 
 	this->xrt_device::destroy = [](xrt_device *xdev) {
@@ -865,7 +867,61 @@ ControllerDevice::get_hand_tracking(enum xrt_input_name name,
 void
 Device::get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation)
 {
+	// A device that went dark may need its history switched between held and
+	// released if the mode changed since; cheap no-op while it's live.
+	if (!pose_valid.load(std::memory_order_relaxed)) {
+		sync_dark_pose();
+	}
 	m_relation_history_get(this->relation_hist, at_timestamp_ns, out_relation);
+}
+
+void
+Device::sync_dark_pose() const
+{
+	// The switch is about hands and trackers; a dark headset always holds.
+	const bool hold = device_type == XRT_DEVICE_TYPE_HMD || u_device_get_hold_pose_when_off();
+	const HistoryTail want = hold ? HistoryTail::HELD : HistoryTail::RELEASED;
+
+	std::lock_guard lk(dark_mutex);
+	if (pose_valid.load(std::memory_order_relaxed) || history_tail == want) {
+		return;
+	}
+	if (!has_last_good) {
+		// Never tracked: nothing to hold, and the history is already empty
+		// or untracked.
+		return;
+	}
+
+	// Push after whatever is newest, the history only accepts increasing times.
+	int64_t latest_ts = 0;
+	xrt_space_relation latest = {};
+	int64_t ts = os_monotonic_get_ns();
+	if (m_relation_history_get_latest(relation_hist, &latest_ts, &latest) && ts <= latest_ts) {
+		ts = latest_ts + 1;
+	}
+
+	xrt_space_relation rel = last_good;
+	rel.linear_velocity = {};
+	rel.angular_velocity = {};
+	if (hold) {
+		// Held: the last good pose, standing still.
+		rel.relation_flags =
+		    (xrt_space_relation_flags)(rel.relation_flags & ~(XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT |
+		                                                      XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT));
+	} else {
+		// Released: untracked, like upstream Monado, so apps can take over.
+		rel.relation_flags = XRT_SPACE_RELATION_BITMASK_NONE;
+	}
+	m_relation_history_push(relation_hist, &rel, ts);
+	history_tail = want;
+}
+
+xrt_result_t
+Device::get_tracking_state(bool *out_connected, bool *out_tracking)
+{
+	*out_connected = connected.load(std::memory_order_relaxed);
+	*out_tracking = *out_connected && tracking.load(std::memory_order_relaxed);
+	return XRT_SUCCESS;
 }
 
 xrt_result_t
@@ -1331,43 +1387,69 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	// Track power state so role assignment can skip powered-off devices.
 	connected.store(newPose.deviceIsConnected, std::memory_order_relaxed);
 
+	const bool valid = newPose.poseIsValid && newPose.deviceIsConnected;
+	tracking.store(valid && newPose.result == vr::TrackingResult_Running_OK, std::memory_order_relaxed);
+	pose_valid.store(valid, std::memory_order_relaxed);
+
 	/*
-	 * Keep the last good pose in the history when the device powers off or
-	 * the pose goes invalid: with sticky role assignment this makes
-	 * in-game hands freeze in place instead of being reported untracked
-	 * and snapping back to the body ("nap mode").
+	 * When the device powers off or the pose goes invalid, by default keep
+	 * the last good pose in the history: with sticky role assignment this
+	 * makes in-game hands freeze in place instead of being reported
+	 * untracked and snapping back to the body ("nap mode"). With
+	 * hold-pose-when-off switched off (libmonado), report it untracked
+	 * instead so apps can take over. sync_dark_pose() does either, once.
 	 */
-	if (!newPose.poseIsValid || !newPose.deviceIsConnected) {
+	const bool is_hmd = device_type == XRT_DEVICE_TYPE_HMD;
+
+	if (is_hmd) {
+		// Log changes in the headset's tracking state, a dark/invalid headset is otherwise invisible.
+		const int state = (newPose.poseIsValid ? 1 : 0) | (newPose.deviceIsConnected ? 2 : 0) |
+		                  ((int)newPose.result << 2);
+		if (state != hmd_last_logged_state.exchange(state, std::memory_order_relaxed)) {
+			DEV_INFO("HMD pose state: poseIsValid=%d deviceIsConnected=%d result=%d",
+			         newPose.poseIsValid ? 1 : 0, newPose.deviceIsConnected ? 1 : 0, (int)newPose.result);
+		}
+	}
+
+	// The headset never goes "dark": like upstream Monado it keeps reporting
+	// the driver's pose (IMU orientation) even when the pose isn't valid, so
+	// the view keeps following the head instead of freezing on a zero pose.
+	if (!valid && !is_hmd) {
+		sync_dark_pose();
 		return;
 	}
 
 	xrt_space_relation relation = {};
 
-	// The pose is known to be valid but that alone is not enough to say whether the data comes from
-	// inference or if it represents actively tracked position and orientation data. Furthermore we avoid
-	// assumptions regarding the validity of time-derivatives until we know that they're based on tracked
-	// data. This is a conservative strategy that should reduce concerns regarding drift. see
-	// https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrSpaceLocationFlagBits.html
-	relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
-	                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_VALID_BIT;
+	if (newPose.poseIsValid) {
+		// The pose is known to be valid but that alone is not enough to say whether the data comes from
+		// inference or if it represents actively tracked position and orientation data. Furthermore we
+		// avoid assumptions regarding the validity of time-derivatives until we know that they're based
+		// on tracked data. This is a conservative strategy that should reduce concerns regarding drift.
+		// see https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrSpaceLocationFlagBits.html
+		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+		                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_VALID_BIT;
 
-	switch (newPose.result) {
-	// see https://github.com/ValveSoftware/openvr/blob/master/docs/Driver_API_Documentation.md
-	case vr::TrackingResult_Running_OK:
-		// If the tracker is running ok then we have actively tracked 6DoF data
-		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-		                           xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
-		                           xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT |
-		                           xrt_space_relation_flags::XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
-		break;
-	case vr::TrackingResult_Fallback_RotationOnly:
-	case vr::TrackingResult_Running_OutOfRange:
-		// If the tracking is degraded we should still be able to assume that we still have tracked 3DoF
-		// data
-		relation.relation_flags |= xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-		                           xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
-		break;
-	default: break;
+		switch (newPose.result) {
+		// see https://github.com/ValveSoftware/openvr/blob/master/docs/Driver_API_Documentation.md
+		case vr::TrackingResult_Running_OK:
+			// If the tracker is running ok then we have actively tracked 6DoF data
+			relation.relation_flags |=
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT |
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
+			break;
+		case vr::TrackingResult_Fallback_RotationOnly:
+		case vr::TrackingResult_Running_OutOfRange:
+			// If the tracking is degraded we should still be able to assume that we still have tracked
+			// 3DoF data
+			relation.relation_flags |=
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+			    xrt_space_relation_flags::XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+			break;
+		default: break;
+		}
 	}
 
 	// The driver still outputs good pose data regardless of the pose results above
@@ -1401,7 +1483,13 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 
 	const int64_t ts = os_monotonic_get_ns() + time_s_to_ns(newPose.poseTimeOffset);
 
+	std::lock_guard lk(dark_mutex);
 	m_relation_history_push(relation_hist, &relation, ts);
+	if (valid) {
+		last_good = relation;
+		has_last_good = true;
+	}
+	history_tail = HistoryTail::LIVE;
 }
 
 vr::ETrackedPropertyError
