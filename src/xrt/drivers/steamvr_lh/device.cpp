@@ -24,6 +24,7 @@
 #include "util/u_hand_tracking.h"
 #include "util/u_logging.h"
 #include "util/u_json.hpp"
+#include "util/u_stage_bounds.h"
 
 #include "util/u_time.h"
 #include "xrt/xrt_defines.h"
@@ -45,6 +46,8 @@
 #include <openvr_driver.h>
 #include <thread>
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <map>
 
 #define DEV_ERR(...) U_LOG_IFL_E(ctx->log_level, __VA_ARGS__)
@@ -1300,28 +1303,108 @@ copy_pose(const vr::HmdQuaternion_t &orientation, const double (&position)[3])
 }
 } // namespace
 
-void
-Device::init_chaperone(const std::string &steam_install)
+namespace {
+/*
+ * SteamVR's room setup: chaperone_info.vrchap holds a standing pose per
+ * tracking universe (and the play area: the walls drawn, and the rectangle
+ * apps get), lighthousedb.json lists the universes the lighthouse driver
+ * knows. Both are watched while running (see Device::poll_chaperone), so a
+ * room setup written while Monado is up applies without a restart.
+ */
+struct ChaperoneFiles
 {
-	static bool initialized = false;
-	if (initialized)
-		return;
+	std::string db_path;
+	std::string chap_path;
+	u_logging_level log_level{U_LOGGING_INFO};
+	std::filesystem::file_time_type db_time{};
+	std::filesystem::file_time_type chap_time{};
+	std::chrono::steady_clock::time_point next_check{};
+	bool watching{false};
+};
 
-	initialized = true;
+//! Guarded by Device::chaperone_mutex.
+ChaperoneFiles chaperone_files;
 
+std::filesystem::file_time_type
+modified_time(const std::string &path)
+{
+	std::error_code ec;
+	const auto time = std::filesystem::last_write_time(path, ec);
+	return ec ? std::filesystem::file_time_type::min() : time;
+}
+
+struct RoomSetup
+{
+	xrt_pose standing;
+	//! Width along X and depth along Z, centred on the standing origin.
+	std::optional<xrt_vec2> play_area;
+};
+
+/*!
+ * SteamVR's quick calibration (and Monadeck's room setup) leaves this 3 x 2 m
+ * box in collision_bounds: walls nobody drew.
+ */
+bool
+is_quick_calibration_box(const xrt::auxiliary::util::json::JSONNode &bounds)
+{
+	const auto walls = bounds.asArray();
+	if (walls.size() != 4) {
+		return false;
+	}
+	for (const auto &wall : walls) {
+		for (const auto &corner : wall.asArray()) {
+			const auto v = corner.asArray();
+			if (v.size() != 3 || std::abs(std::abs(v[0].asDouble()) - 1.5) > 1e-3 ||
+			    std::abs(std::abs(v[2].asDouble()) - 1.0) > 1e-3) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/*!
+ * The play area apps are told about: SteamVR's rectangle, once walls were
+ * drawn around it.
+ */
+std::optional<xrt_vec2>
+play_area_of(const xrt::auxiliary::util::json::JSONNode &info)
+{
+	const auto walls = info["collision_bounds"];
+	const auto size = info["play_area"].asArray();
+	if (walls.asArray().empty() || is_quick_calibration_box(walls) || size.size() != 2) {
+		return std::nullopt;
+	}
+	const xrt_vec2 area{static_cast<float>(size[0].asDouble()), static_cast<float>(size[1].asDouble())};
+	if (!(area.x > 0.1f && area.y > 0.1f)) {
+		return std::nullopt;
+	}
+	return area;
+}
+
+/*!
+ * The room setup of the first known universe that has room setup data, or
+ * nothing (logged at @p failure_level) if the files are missing or don't match.
+ */
+std::optional<RoomSetup>
+load_chaperone(const ChaperoneFiles &files, u_logging_level failure_level)
+{
+	const u_logging_level log_level = files.log_level;
 	// Lighthouse driver seems to create a lighthousedb.json and a chaperone_info.vrchap (which is json)
 	// We will use the known_universes from the lighthousedb.json to match to a universe from chaperone_info.vrchap
 
 	using xrt::auxiliary::util::json::JSONNode;
-	auto lighthousedb = JSONNode::loadFromFile(steam_install + "/config/lighthouse/lighthousedb.json");
+	auto lighthousedb = JSONNode::loadFromFile(files.db_path);
 	if (lighthousedb.isInvalid()) {
-		DEV_ERR("Couldn't load lighthousedb file, playspace center will be off - was Room Setup run?");
-		return;
+		U_LOG_IFL(failure_level, log_level,
+		          "Couldn't load lighthousedb file, playspace center will be off - was Room Setup run?");
+		return std::nullopt;
 	}
-	auto chap_info = JSONNode::loadFromFile(steam_install + "/config/chaperone_info.vrchap");
+	auto chap_info = JSONNode::loadFromFile(files.chap_path);
 	if (chap_info.isInvalid()) {
-		DEV_ERR("Couldn't load chaperone info, playspace center will be off - was Room Setup run?");
-		return;
+		U_LOG_IFL(failure_level, log_level,
+		          "Couldn't load chaperone info, playspace center will be off - was Room Setup run?");
+		return std::nullopt;
 	}
 
 	JSONNode info = {};
@@ -1333,7 +1416,7 @@ Device::init_chaperone(const std::string &steam_install)
 		const std::string id = universe["id"].asString();
 		for (const JSONNode &u : chap_info["universes"].asArray()) {
 			if (u["universeID"].asString() == id) {
-				DEV_INFO("Found info for universe %s", id.c_str());
+				U_LOG_IFL_I(log_level, "Found info for universe %s", id.c_str());
 				info = u;
 				universe_found = true;
 				break;
@@ -1345,8 +1428,9 @@ Device::init_chaperone(const std::string &steam_install)
 	}
 
 	if (info.isInvalid()) {
-		DEV_ERR("Couldn't find chaperone info for any known universe, playspace center will be off");
-		return;
+		U_LOG_IFL(failure_level, log_level,
+		          "Couldn't find chaperone info for any known universe, playspace center will be off");
+		return std::nullopt;
 	}
 
 	std::vector<JSONNode> translation_arr = info["standing"]["translation"].asArray();
@@ -1356,16 +1440,91 @@ Device::init_chaperone(const std::string &steam_install)
 		translation_arr.push_back(JSONNode("0.0"));
 	}
 
+	xrt_pose pose = XRT_POSE_IDENTITY;
 	const double yaw = info["standing"]["yaw"].asDouble();
 	const xrt_vec3 yaw_axis{0.0, -1.0, 0.0};
-	math_quat_from_angle_vector(static_cast<float>(yaw), &yaw_axis, &chaperone.orientation);
-	chaperone.position = copy_vec3({
+	math_quat_from_angle_vector(static_cast<float>(yaw), &yaw_axis, &pose.orientation);
+	pose.position = copy_vec3({
 	    translation_arr[0].asDouble(),
 	    translation_arr[1].asDouble(),
 	    translation_arr[2].asDouble(),
 	});
-	math_quat_rotate_vec3(&chaperone.orientation, &chaperone.position, &chaperone.position);
-	DEV_INFO("Initialized chaperone data.");
+	math_quat_rotate_vec3(&pose.orientation, &pose.position, &pose.position);
+	return RoomSetup{pose, play_area_of(info)};
+}
+
+//! Tell apps about the play area (logged when it changes).
+void
+publish_play_area(const std::optional<xrt_vec2> &area, u_logging_level log_level)
+{
+	xrt_vec2 before{};
+	const bool had = u_stage_bounds_get(&before);
+	u_stage_bounds_set(area ? &*area : nullptr);
+	if (area && (!had || std::memcmp(&before, &*area, sizeof(xrt_vec2)) != 0)) {
+		U_LOG_IFL_I(log_level, "Play area for apps: %.2f x %.2f m", area->x, area->y);
+	} else if (!area && had) {
+		U_LOG_IFL_I(log_level, "No play area for apps.");
+	}
+}
+} // namespace
+
+void
+Device::init_chaperone(const std::string &steam_install)
+{
+	std::lock_guard lk(chaperone_mutex);
+	if (chaperone_files.watching)
+		return;
+
+	chaperone_files.db_path = steam_install + "/config/lighthouse/lighthousedb.json";
+	chaperone_files.chap_path = steam_install + "/config/chaperone_info.vrchap";
+	chaperone_files.log_level = ctx->log_level;
+	chaperone_files.db_time = modified_time(chaperone_files.db_path);
+	chaperone_files.chap_time = modified_time(chaperone_files.chap_path);
+	chaperone_files.watching = true;
+
+	if (auto room = load_chaperone(chaperone_files, U_LOGGING_ERROR)) {
+		chaperone = room->standing;
+		publish_play_area(room->play_area, chaperone_files.log_level);
+		DEV_INFO("Initialized chaperone data.");
+	}
+}
+
+void
+Device::poll_chaperone()
+{
+	ChaperoneFiles files;
+	{
+		std::lock_guard lk(chaperone_mutex);
+		const auto now = std::chrono::steady_clock::now();
+		if (!chaperone_files.watching || now < chaperone_files.next_check) {
+			return;
+		}
+		chaperone_files.next_check = now + std::chrono::seconds(1);
+
+		const auto db_time = modified_time(chaperone_files.db_path);
+		const auto chap_time = modified_time(chaperone_files.chap_path);
+		if (db_time == chaperone_files.db_time && chap_time == chaperone_files.chap_time) {
+			return;
+		}
+		chaperone_files.db_time = db_time;
+		chaperone_files.chap_time = chap_time;
+		files = chaperone_files;
+	}
+
+	// Parsed outside the lock: update_pose takes it on the driver's threads.
+	// A file that's gone or half-written keeps the play space we have.
+	const std::optional<RoomSetup> room = load_chaperone(files, U_LOGGING_DEBUG);
+	if (!room) {
+		return;
+	}
+	publish_play_area(room->play_area, files.log_level);
+
+	std::lock_guard lk(chaperone_mutex);
+	const bool changed = std::memcmp(&chaperone, &room->standing, sizeof(xrt_pose)) != 0;
+	chaperone = room->standing;
+	if (changed) {
+		U_LOG_IFL_I(files.log_level, "Room setup changed on disk, play space updated.");
+	}
 }
 
 inline xrt_space_relation_flags
@@ -1477,9 +1636,14 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	math_quat_rotate_vec3(&world.orientation, &relation.angular_velocity, &relation.angular_velocity);
 
 	// apply chaperone transform
-	math_pose_transform(&chaperone, &relation.pose, &relation.pose);
-	math_quat_rotate_vec3(&chaperone.orientation, &relation.linear_velocity, &relation.linear_velocity);
-	math_quat_rotate_vec3(&chaperone.orientation, &relation.angular_velocity, &relation.angular_velocity);
+	xrt_pose room;
+	{
+		std::lock_guard lk(chaperone_mutex);
+		room = chaperone;
+	}
+	math_pose_transform(&room, &relation.pose, &relation.pose);
+	math_quat_rotate_vec3(&room.orientation, &relation.linear_velocity, &relation.linear_velocity);
+	math_quat_rotate_vec3(&room.orientation, &relation.angular_velocity, &relation.angular_velocity);
 
 	const int64_t ts = os_monotonic_get_ns() + time_s_to_ns(newPose.poseTimeOffset);
 
