@@ -364,6 +364,14 @@ u_pc_destroy(struct u_pacing_compositor **upc_ptr)
  */
 
 /*!
+ * Largest frame divisor supported by @ref u_pacing_app::set_frame_divisor,
+ * at 90Hz this means the lowest app frame rate cap is 22.5 fps.
+ *
+ * @ingroup aux_pacing
+ */
+#define U_PACING_APP_MAX_FRAME_DIVISOR (4)
+
+/*!
  * This application pacing helper is designed to schedule the rendering time of
  * clients that submit frames to a compositor, which runs its own render loop
  * that picks latest completed frames for that client.
@@ -489,6 +497,24 @@ struct u_pacing_app
 	 * Destroy this u_pacing_app.
 	 */
 	void (*destroy)(struct u_pacing_app *upa);
+
+	/*!
+	 * Cap the app's frame rate to every Nth display frame: the app is paced
+	 * with a frame period of at least @p divisor display periods, and the
+	 * predicted display times are kept on a stable every-Nth-vsync cadence.
+	 * The compositor keeps showing (and reprojecting) the last delivered
+	 * frame in between.
+	 *
+	 * A divisor of 1 means no cap, this is the default. Values are clamped
+	 * to [1, @ref U_PACING_APP_MAX_FRAME_DIVISOR].
+	 *
+	 * Safe to call from any thread, takes effect on the next predict call.
+	 * Optional, may be NULL, use @ref u_pa_set_frame_divisor.
+	 *
+	 * @param upa     App pacer struct.
+	 * @param divisor The frame divisor.
+	 */
+	void (*set_frame_divisor)(struct u_pacing_app *upa, uint32_t divisor);
 };
 
 /*!
@@ -610,6 +636,23 @@ static inline void
 u_pa_retired(struct u_pacing_app *upa, int64_t frame_id, int64_t when_ns)
 {
 	upa->retired(upa, frame_id, when_ns);
+}
+
+/*!
+ * @copydoc u_pacing_app::set_frame_divisor
+ *
+ * Helper for calling through the function pointer, does nothing if the
+ * pacer doesn't support frame divisors.
+ *
+ * @public @memberof u_pacing_app
+ * @ingroup aux_pacing
+ */
+static inline void
+u_pa_set_frame_divisor(struct u_pacing_app *upa, uint32_t divisor)
+{
+	if (upa->set_frame_divisor != NULL) {
+		upa->set_frame_divisor(upa, divisor);
+	}
 }
 
 /*!

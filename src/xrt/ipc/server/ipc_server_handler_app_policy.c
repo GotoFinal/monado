@@ -85,6 +85,14 @@ ipc_handle_app_instance_create_app_system(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
+	/*
+	 * Seed the server's default render scale, before we return the app
+	 * system to the client and it reads the view configuration for the
+	 * first time (in xrCreateInstance), so even apps that never re-query
+	 * the recommended size get it.
+	 */
+	ipc_server_apply_default_view_scale_to_new_app_system(ics, xasys);
+
 	return XRT_SUCCESS;
 }
 

@@ -776,6 +776,22 @@ system_compositor_session_get_running_state(struct xrt_system_compositor *xsc,
 }
 
 
+static xrt_result_t
+system_compositor_set_frame_divisor(struct xrt_system_compositor *xsc,
+                                    struct xrt_compositor *xc,
+                                    uint32_t frame_divisor)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+	struct multi_compositor *mc = multi_compositor(xc);
+	(void)msc;
+
+	// The pacer setter is thread safe, the caller makes sure mc stays alive.
+	u_pa_set_frame_divisor(mc->upa, frame_divisor);
+
+	return XRT_SUCCESS;
+}
+
+
 /*
  *
  * System compositor functions.
@@ -803,6 +819,16 @@ system_compositor_get_view_config(struct xrt_system_compositor *xsc,
 	return msc->get_view_config_callback(msc->xcn, view_type, out_view_config);
 }
 
+// Only asks the driver, safe from any thread like the colour gain above.
+static xrt_result_t
+system_compositor_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return xrt_comp_get_gpu_memory_info(&msc->xcn->base, out_info);
+}
+
+// Only stores or reads a value the render thread picks up every frame.
 static void
 system_compositor_node_break_apart(struct xrt_system_node *node)
 {
@@ -877,6 +903,8 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->xmcc.notify_lost = system_compositor_notify_lost;
 	msc->xmcc.notify_display_refresh_changed = system_compositor_notify_display_refresh_changed;
 	msc->xmcc.session_get_running_state = system_compositor_session_get_running_state;
+	msc->base.get_gpu_memory_info = system_compositor_get_gpu_memory_info;
+	msc->xmcc.set_frame_divisor = system_compositor_set_frame_divisor;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;
 	msc->upaf = upaf;

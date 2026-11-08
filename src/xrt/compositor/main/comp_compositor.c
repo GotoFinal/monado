@@ -379,6 +379,77 @@ compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_displa
 	return XRT_SUCCESS;
 }
 
+/*
+ * Free GPU memory as VK_EXT_memory_budget reports it. The budget of a heap is
+ * what this process may have allocated in total, so budget minus our own usage
+ * is what is left for anybody, which is the number a render scale change has
+ * to fit into (the apps allocate their render targets out of the same memory).
+ */
+static xrt_result_t
+compositor_get_gpu_memory_info(struct xrt_compositor *xc, struct xrt_gpu_memory_info *out_info)
+{
+#ifdef VK_EXT_memory_budget
+	struct comp_compositor *c = comp_compositor(xc);
+	struct vk_bundle *vk = get_vk(c);
+
+	// Not in the generated function table, looked up once (a benign race, the result is the same).
+	static PFN_vkGetPhysicalDeviceMemoryProperties2 get_props2 = NULL;
+	if (get_props2 == NULL) {
+		PFN_vkVoidFunction fn =
+		    vk->vkGetInstanceProcAddr(vk->instance, "vkGetPhysicalDeviceMemoryProperties2");
+		if (fn == NULL) {
+			fn = vk->vkGetInstanceProcAddr(vk->instance, "vkGetPhysicalDeviceMemoryProperties2KHR");
+		}
+		if (fn == NULL) {
+			return XRT_ERROR_NOT_IMPLEMENTED;
+		}
+		get_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)fn;
+	}
+
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+	};
+	VkPhysicalDeviceMemoryProperties2 props = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+	    .pNext = &budget,
+	};
+	get_props2(vk->physical_device, &props);
+
+	uint64_t total = 0;
+	uint64_t available = 0;
+	bool any = false;
+	for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++) {
+		if ((props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
+			continue;
+		}
+
+		// Left at zero by a driver that doesn't have the extension.
+		if (budget.heapBudget[i] == 0) {
+			continue;
+		}
+
+		any = true;
+		total += props.memoryProperties.memoryHeaps[i].size;
+		if (budget.heapBudget[i] > budget.heapUsage[i]) {
+			available += budget.heapBudget[i] - budget.heapUsage[i];
+		}
+	}
+
+	if (!any) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	out_info->total_bytes = total;
+	out_info->available_bytes = available;
+
+	return XRT_SUCCESS;
+#else
+	(void)xc;
+	(void)out_info;
+	return XRT_ERROR_NOT_IMPLEMENTED;
+#endif
+}
+
 static xrt_result_t
 compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display_refresh_rate_hz)
 {
@@ -602,6 +673,9 @@ static const char *required_device_extensions[] = {
 static const char *optional_device_extensions[] = {
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
     VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,   //
+#ifdef VK_EXT_memory_budget
+    VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, // For compositor_get_gpu_memory_info.
+#endif
 
 // Platform version of "external_fence" and "external_semaphore"
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
@@ -1118,6 +1192,7 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	iface->layer_commit = compositor_layer_commit;
 	iface->get_display_refresh_rate = compositor_get_display_refresh_rate;
 	iface->request_display_refresh_rate = compositor_request_display_refresh_rate;
+	iface->get_gpu_memory_info = compositor_get_gpu_memory_info;
 	iface->destroy = compositor_destroy;
 	c->frame.waited.id = -1;
 	c->frame.rendering.id = -1;
@@ -1237,12 +1312,34 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	// @note If timewarp is disabled this is not supported.
 	sys_info->supports_fov_mutable = true;
 
+	// The largest swapchain image apps may be offered (see the max below).
+	VkPhysicalDeviceProperties pdp = {0};
+	get_vk(c)->vkGetPhysicalDeviceProperties(get_vk(c)->physical_device, &pdp);
+	uint32_t max_image_dim = pdp.limits.maxImageDimension2D;
+	if (max_image_dim < 4096) {
+		max_image_dim = 4096;
+	}
+
 	// clang-format off
 	for (uint32_t i = 0; i < view_count; ++i) {
 		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
 		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
-		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
-		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
+		/*
+		 * The max is 2.25 times the recommended size per side (at
+		 * least twice the panel), so the runtime render scale
+		 * (monado-ctl --set-scale, 10-500% of the recommended pixel
+		 * count, which is up to 2.24 times each side) can reach 500%
+		 * even when the recommendation is already above the panel.
+		 * Capped to the GPU's largest 2D image.
+		 */
+		double max_factor = 2.25 * (scale > 1.0 ? scale : 1.0);
+		if (max_factor < 2.0) {
+			max_factor = 2.0;
+		}
+		uint32_t w_2 = (uint32_t)(xdev->hmd->views[i].display.w_pixels * max_factor);
+		uint32_t h_2 = (uint32_t)(xdev->hmd->views[i].display.h_pixels * max_factor);
+		w_2 = w_2 > max_image_dim ? max_image_dim : w_2;
+		h_2 = h_2 > max_image_dim ? max_image_dim : h_2;
 
 		c->view_configs[0].views[i].recommended.width_pixels  = w;
 		c->view_configs[0].views[i].recommended.height_pixels = h;

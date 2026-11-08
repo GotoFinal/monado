@@ -75,6 +75,7 @@ struct xrt_body_tracker;
 struct xrt_hand_tracker;
 struct xrt_io_cache;
 struct xrt_compositor;
+struct xrt_app_system;
 struct xrt_compositor_native;
 struct xrt_allocation_collection;
 
@@ -257,6 +258,19 @@ struct ipc_client_state
 
 	//! Per-space: the held relation, replayed while frozen.
 	struct xrt_space_relation space_freeze_relation[IPC_MAX_CLIENT_SPACES];
+
+	/*!
+	 * A per-client recommended view config was set for this client (by
+	 * monado-ctl or libmonado), so changes to the server's default view
+	 * scale no longer apply to it. Protected by the global lock.
+	 */
+	bool view_config_overridden;
+
+	/*!
+	 * Per-client frame divisor override, zero means follow the server's
+	 * default frame divisor. Protected by the global lock.
+	 */
+	uint32_t frame_divisor_override;
 };
 
 enum ipc_thread_state
@@ -519,6 +533,59 @@ struct ipc_server
 
 	//! Disable listening on stdin for server stop.
 	bool no_stdin;
+
+	/*!
+	 * Defaults applied to every client, changeable at runtime through
+	 * monado-ctl or libmonado. Protected by the global lock.
+	 */
+	struct
+	{
+		/*!
+		 * Render scale in percent of the pixel count of the system
+		 * compositor's recommended view size, as in SteamVR: 100 means
+		 * the plain system recommendation, 200 twice the pixels.
+		 */
+		float view_scale_percent;
+
+		//! The app renders every Nth display frame, 1 means no cap.
+		uint32_t frame_divisor;
+	} client_defaults;
+
+	/*!
+	 * Changes of the default view scale are carried out by a worker
+	 * thread, see ipc_server_set_default_view_scale. Protected by the
+	 * lock of @ref oth, which is never held together with the global lock.
+	 */
+	struct
+	{
+		struct os_thread_helper oth;
+
+		//! The worker thread runs, without it changes are applied at once.
+		bool started;
+
+		//! A request the worker has not picked up yet.
+		bool pending;
+
+		//! The latest request, in percent.
+		float requested_percent;
+
+		//! When the latest request came in.
+		int64_t requested_ns;
+
+		/*!
+		 * What ipc_server_get_default_view_scale returns: the latest
+		 * request while it is being carried out, then what was applied
+		 * (lower than the request if it didn't fit into GPU memory).
+		 */
+		float reported_percent;
+
+		/*!
+		 * GPU memory the apps freed per unit of pixel count (the one at
+		 * 100% is one unit) when the last change took them to the low
+		 * resolution, zero until measured. Only used by the worker.
+		 */
+		double bytes_per_scale_unit;
+	} view_scale_change;
 };
 
 /*!
@@ -616,6 +683,77 @@ ipc_server_set_client_recommended_view_config(struct ipc_server *s,
                                               uint32_t client_id,
                                               enum xrt_view_type view_type,
                                               const struct xrt_recommended_view_config *recommended_view_config);
+
+/*!
+ * Get the default render scale (percent of the pixel count of the system
+ * recommended view size) that is applied to clients.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_get_default_view_scale(struct ipc_server *s, float *out_percent);
+
+/*!
+ * Set the default render scale (percent of the pixel count of the system
+ * recommended view size, 10 to 500), re-applied to all connected clients
+ * without a per-client override, and to every client that connects afterwards.
+ *
+ * Returns at once, a worker thread carries the change out once no new request
+ * has come in for a moment (a slider being dragged is one change, not one per
+ * step). Apps allocate their new render targets before they free the old
+ * ones, so the worker first takes the clients to a low resolution, which also
+ * tells it how much GPU memory they use per pixel, and then to the requested
+ * one, or to the largest one that fits into the free GPU memory.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_default_view_scale(struct ipc_server *s, float percent);
+
+/*!
+ * Seed a freshly created app system of a client with the server's default
+ * render scale, called before the client gets to read any view configuration.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_apply_default_view_scale_to_new_app_system(volatile struct ipc_client_state *ics,
+                                                      struct xrt_app_system *xasys);
+
+/*!
+ * Get the default frame divisor applied to clients.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_get_default_frame_divisor(struct ipc_server *s, uint32_t *out_divisor);
+
+/*!
+ * Set the default frame divisor, re-applied to all connected clients without a
+ * per-client override, and to every client that creates a session afterwards.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_default_frame_divisor(struct ipc_server *s, uint32_t divisor);
+
+/*!
+ * Set the frame divisor for one client, zero clears the override so the client
+ * follows the server default again.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_client_frame_divisor(struct ipc_server *s, uint32_t client_id, uint32_t divisor);
+
+/*!
+ * Apply the client's effective frame divisor to its compositor, called when
+ * the client's session and compositor have been created.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_apply_frame_divisor_to_new_compositor(volatile struct ipc_client_state *ics);
 
 /*!
  * Called by client threads to set a session to active.

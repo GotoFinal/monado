@@ -993,6 +993,23 @@ enum xrt_thread_hint
 	XRT_THREAD_HINT_RENDERER_WORKER = 4,
 };
 
+
+/*!
+ * How much memory the GPU the compositor runs on has, and how much of it can
+ * still be allocated, see @ref xrt_compositor::get_gpu_memory_info.
+ */
+struct xrt_gpu_memory_info
+{
+	//! Size of the device local memory, in bytes.
+	uint64_t total_bytes;
+
+	/*!
+	 * Device local memory nobody has allocated yet, in bytes: what the
+	 * driver says this process may use, minus what it uses already.
+	 */
+	uint64_t available_bytes;
+};
+
 /*!
  * @interface xrt_compositor
  *
@@ -1414,6 +1431,18 @@ struct xrt_compositor
 	xrt_result_t (*get_reference_bounds_rect)(struct xrt_compositor *xc,
 	                                          enum xrt_reference_space_type reference_space_type,
 	                                          struct xrt_vec2 *bounds);
+
+	/*!
+	 * Optional: how much memory the compositor's GPU has and how much of
+	 * it is still free. Must be safe to call from any thread.
+	 *
+	 * @param xc            Self pointer
+	 * @param[out] out_info Filled in on success.
+	 *
+	 * @return XRT_SUCCESS, or XRT_ERROR_NOT_IMPLEMENTED if the driver can
+	 *         not tell (no VK_EXT_memory_budget).
+	 */
+	xrt_result_t (*get_gpu_memory_info)(struct xrt_compositor *xc, struct xrt_gpu_memory_info *out_info);
 
 	/*!
 	 * Teardown the compositor.
@@ -1916,6 +1945,24 @@ xrt_comp_get_reference_bounds_rect(struct xrt_compositor *xc,
 	}
 
 	return xc->get_reference_bounds_rect(xc, reference_space_type, bounds);
+}
+
+/*!
+ * @copydoc xrt_compositor::get_gpu_memory_info
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the compositor does not implement it.
+ *
+ * @public @memberof xrt_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_comp_get_gpu_memory_info(struct xrt_compositor *xc, struct xrt_gpu_memory_info *out_info)
+{
+	if (xc->get_gpu_memory_info == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xc->get_gpu_memory_info(xc, out_info);
 }
 
 /*!
@@ -2437,6 +2484,15 @@ struct xrt_multi_compositor_control
 	xrt_result_t (*session_get_running_state)(struct xrt_system_compositor *xsc,
 	                                          struct xrt_compositor *xc,
 	                                          struct xrt_compositor_session_running_state *out_running_state);
+
+	/*!
+	 * Cap the frame rate of this client/session to every Nth display
+	 * frame, the compositor reprojects the last frame in between.
+	 * A divisor of 1 removes the cap. Optional, may be NULL.
+	 */
+	xrt_result_t (*set_frame_divisor)(struct xrt_system_compositor *xsc,
+	                                  struct xrt_compositor *xc,
+	                                  uint32_t frame_divisor);
 };
 
 /*!
@@ -2489,6 +2545,14 @@ struct xrt_system_compositor
 	xrt_result_t (*get_view_config)(struct xrt_system_compositor *xsc,
 	                                enum xrt_view_type view_type,
 	                                struct xrt_view_config *out_view_config);
+
+	/*!
+	 * Optional: memory of the GPU the system composites on, see
+	 * @ref xrt_compositor::get_gpu_memory_info. Safe to call from any
+	 * thread.
+	 */
+	xrt_result_t (*get_gpu_memory_info)(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info);
+
 };
 
 /*!
@@ -2640,6 +2704,26 @@ xrt_syscomp_session_get_running_state(struct xrt_system_compositor *xsc,
 }
 
 /*!
+ * @copydoc xrt_multi_compositor_control::set_frame_divisor
+ *
+ * Helper for calling through the function pointer.
+ *
+ * If the system compositor @p xsc does not implement @ref xrt_multi_compositor_control,
+ * or this function, this returns @ref XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_set_frame_divisor(struct xrt_system_compositor *xsc, struct xrt_compositor *xc, uint32_t frame_divisor)
+{
+	if (xsc->xmcc == NULL || xsc->xmcc->set_frame_divisor == NULL) {
+		return XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED;
+	}
+
+	return xsc->xmcc->set_frame_divisor(xsc, xc, frame_divisor);
+}
+
+/*!
  * @copydoc xrt_system_compositor::create_native_compositor
  *
  * Helper for calling through the function pointer.
@@ -2668,6 +2752,24 @@ xrt_syscomp_get_view_config(struct xrt_system_compositor *xsc,
                             struct xrt_view_config *out_view_config)
 {
 	return xsc->get_view_config(xsc, view_type, out_view_config);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::get_gpu_memory_info
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info)
+{
+	if (xsc->get_gpu_memory_info == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->get_gpu_memory_info(xsc, out_info);
 }
 
 

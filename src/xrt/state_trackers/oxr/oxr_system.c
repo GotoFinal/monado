@@ -420,7 +420,17 @@ oxr_system_push_pending_resolution_recommendation_events(struct oxr_logger *log,
 	xrt_result_t xret;
 
 	timepoint_ns now = os_monotonic_get_ns();
-	if (sys->xsysc != NULL && sys->inst->extensions.EXT_view_configuration_views_change) {
+
+	/*
+	 * Apps that have not enabled the extension get no event, but we still
+	 * update the cached recommendation so that they pick it up the next time
+	 * they query. Only do that while the app has no session, it might be
+	 * using the old size for swapchains it has already created.
+	 */
+	bool has_ext = sys->inst->extensions.EXT_view_configuration_views_change;
+	bool may_update = has_ext || sess == NULL;
+
+	if (sys->xsysc != NULL && may_update) {
 		const struct xrt_system_compositor_info *info = &sys->xsysc->info;
 		if (info->view_type_count == 0) {
 			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Unexpected condition having no view configs");
@@ -487,7 +497,9 @@ oxr_system_push_pending_resolution_recommendation_events(struct oxr_logger *log,
 					        view_config.views[view].recommended.sample_count);
 				}
 
-				oxr_event_push_XrEventDataViewConfigurationViewsChangedEXT(log, sys, view_type);
+				if (has_ext) {
+					oxr_event_push_XrEventDataViewConfigurationViewsChangedEXT(log, sys, view_type);
+				}
 			}
 			os_mutex_unlock(&sys->view_config_mutex);
 		}

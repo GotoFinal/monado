@@ -132,5 +132,36 @@
 		"out": [
 			{"name": "view_config", "type": "struct xrt_view_config"}
 		]
+	},
+
+	"system_get_default_view_scale": {
+		"out": [
+			{"name": "percent", "type": "float"}
+		]
+	},
+
+	"system_set_default_view_scale": {
+		"in": [
+			{"name": "percent", "type": "float"}
+		]
+	},
+
+	"system_get_default_frame_divisor": {
+		"out": [
+			{"name": "divisor", "type": "uint32_t"}
+		]
+	},
+
+	"system_set_default_frame_divisor": {
+		"in": [
+			{"name": "divisor", "type": "uint32_t"}
+		]
+	},
+
+	"system_set_client_frame_divisor": {
+		"in": [
+			{"name": "id", "type": "uint32_t"},
+			{"name": "divisor", "type": "uint32_t"}
+		]
 	}
 }

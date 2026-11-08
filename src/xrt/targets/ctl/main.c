@@ -20,6 +20,7 @@
 
 #include <getopt.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,6 +39,12 @@ typedef enum op_mode
 	MODE_SET_BRIGHTNESS,
 	MODE_SET_CONTROLLER_FREEZE,
 	MODE_HOLD_POSE,
+	MODE_GET_SCALE,
+	MODE_SET_SCALE,
+	MODE_SCALE_CLIENT,
+	MODE_GET_FPS_DIVISOR,
+	MODE_SET_FPS_DIVISOR,
+	MODE_FPS_DIVISOR_CLIENT,
 } op_mode_t;
 
 
@@ -348,6 +355,231 @@ set_brightness(struct ipc_connection *ipc_c, int device_id, const char *value)
 	return 0;
 }
 
+/*!
+ * Parse a number with an optional trailing %, returns false if @p str isn't fully a number.
+ */
+static bool
+parse_float(const char *str, float *out_value)
+{
+	if (str == NULL || *str == '\0') {
+		return false;
+	}
+
+	char *end = NULL;
+	float value = strtof(str, &end);
+	if (end == str || (*end != '\0' && strcmp(end, "%") != 0)) {
+		return false;
+	}
+
+	*out_value = value;
+	return true;
+}
+
+static bool
+parse_u32(const char *str, uint32_t *out_value)
+{
+	if (str == NULL || *str == '\0' || *str == '-') {
+		return false;
+	}
+
+	char *end = NULL;
+	unsigned long value = strtoul(str, &end, 10);
+	if (end == str || *end != '\0' || value > UINT32_MAX) {
+		return false;
+	}
+
+	*out_value = (uint32_t)value;
+	return true;
+}
+
+int
+get_scale(struct ipc_connection *ipc_c)
+{
+	float percent = 0.0f;
+	xrt_result_t r = ipc_call_system_get_default_view_scale(ipc_c, &percent);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get default render scale.\n");
+		return 1;
+	}
+
+	P("%g\n", percent);
+
+	return 0;
+}
+
+int
+set_scale(struct ipc_connection *ipc_c, const char *value)
+{
+	float percent = 0.0f;
+	if (!parse_float(value, &percent)) {
+		PE("--set-scale takes a percentage, got '%s'.\n", value);
+		return 1;
+	}
+
+	xrt_result_t r = ipc_call_system_set_default_view_scale(ipc_c, percent);
+	if (r == XRT_ERROR_INVALID_ARGUMENT) {
+		PE("Render scale %g%% is out of range (10-500).\n", percent);
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set default render scale.\n");
+		return 1;
+	}
+
+	P("Default render scale set to %g%%.\n", percent);
+
+	return 0;
+}
+
+/*!
+ * Set a per-client recommended view config with @p value percent of the pixel
+ * count of the system recommendation (each side scaled by the square root, as
+ * the default render scale does), zero clears the override (the client follows
+ * the default render scale again).
+ */
+int
+scale_client(struct ipc_connection *ipc_c, int client_id, const char *value)
+{
+	float percent = 0.0f;
+	if (!parse_float(value, &percent)) {
+		PE("--scale-client takes a client id and a percentage, got '%s'.\n", value ? value : "");
+		return 1;
+	}
+
+	bool clear = percent == 0.0f;
+	if (!clear && (percent < 10.0f || percent > 500.0f)) {
+		PE("Render scale %g%% is out of range (10-500, or 0 to follow the default).\n", percent);
+		return 1;
+	}
+
+	struct xrt_system_compositor_info info;
+	xrt_result_t r = ipc_call_system_compositor_get_info(ipc_c, &info);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get system compositor info.\n");
+		return 1;
+	}
+
+	for (uint32_t i = 0; i < info.view_type_count; i++) {
+		enum xrt_view_type view_type = info.view_types[i];
+
+		struct xrt_view_config default_view_config;
+		struct xrt_recommended_view_config recommended = {.valid = false};
+		r = ipc_call_system_get_client_view_config(ipc_c, client_id, view_type, &default_view_config,
+		                                           &recommended);
+		if (r != XRT_SUCCESS) {
+			PE("Failed to get view config for client %d.\n", client_id);
+			return 1;
+		}
+
+		// An invalid recommendation makes the client follow the default render scale again.
+		recommended = (struct xrt_recommended_view_config){
+		    .valid = !clear,
+		    .view_count = default_view_config.view_count,
+		};
+
+		for (uint32_t v = 0; !clear && v < default_view_config.view_count && v < XRT_MAX_VIEWS; v++) {
+			const struct xrt_view_config_properties *props = &default_view_config.views[v];
+
+			const double side_scale = sqrt((double)percent / 100.0);
+			uint32_t w = (uint32_t)((double)props->recommended.width_pixels * side_scale + 0.5);
+			uint32_t h = (uint32_t)((double)props->recommended.height_pixels * side_scale + 0.5);
+
+			w = w < 1 ? 1 : w;
+			h = h < 1 ? 1 : h;
+			w = w > props->max.width_pixels ? props->max.width_pixels : w;
+			h = h > props->max.height_pixels ? props->max.height_pixels : h;
+
+			recommended.views[v].width_pixels = w;
+			recommended.views[v].height_pixels = h;
+			recommended.views[v].sample_count = props->recommended.sample_count;
+		}
+
+		r = ipc_call_system_set_client_recommended_view_config(ipc_c, client_id, view_type, &recommended);
+		if (r != XRT_SUCCESS) {
+			PE("Failed to set recommended view config for client %d.\n", client_id);
+			return 1;
+		}
+
+		if (!clear && default_view_config.view_count > 0) {
+			P("Client %d view type %d: %ux%u per view.\n", client_id, view_type,
+			  recommended.views[0].width_pixels, recommended.views[0].height_pixels);
+		}
+	}
+
+	if (clear) {
+		P("Client %d follows the default render scale.\n", client_id);
+	}
+
+	return 0;
+}
+
+int
+get_fps_divisor(struct ipc_connection *ipc_c)
+{
+	uint32_t divisor = 0;
+	xrt_result_t r = ipc_call_system_get_default_frame_divisor(ipc_c, &divisor);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get default frame divisor.\n");
+		return 1;
+	}
+
+	P("%u\n", divisor);
+
+	return 0;
+}
+
+int
+set_fps_divisor(struct ipc_connection *ipc_c, const char *value)
+{
+	uint32_t divisor = 0;
+	if (!parse_u32(value, &divisor)) {
+		PE("--set-fps-divisor takes a number, got '%s'.\n", value);
+		return 1;
+	}
+
+	xrt_result_t r = ipc_call_system_set_default_frame_divisor(ipc_c, divisor);
+	if (r == XRT_ERROR_INVALID_ARGUMENT) {
+		PE("Frame divisor %u is out of range (1-4).\n", divisor);
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set default frame divisor.\n");
+		return 1;
+	}
+
+	P("Default frame divisor set to %u.\n", divisor);
+
+	return 0;
+}
+
+int
+fps_divisor_client(struct ipc_connection *ipc_c, int client_id, const char *value)
+{
+	uint32_t divisor = 0;
+	if (!parse_u32(value, &divisor)) {
+		PE("--fps-divisor-client takes a client id and a number, got '%s'.\n", value ? value : "");
+		return 1;
+	}
+
+	xrt_result_t r = ipc_call_system_set_client_frame_divisor(ipc_c, client_id, divisor);
+	if (r == XRT_ERROR_INVALID_ARGUMENT) {
+		PE("Frame divisor %u is out of range (1-4, or 0 to follow the default).\n", divisor);
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set frame divisor for client %d.\n", client_id);
+		return 1;
+	}
+
+	if (divisor == 0) {
+		P("Client %d follows the default frame divisor.\n", client_id);
+	} else {
+		P("Client %d frame divisor set to %u.\n", client_id, divisor);
+	}
+
+	return 0;
+}
+
 enum LongOptions
 {
 	OPTION_DEVICE = 1,
@@ -356,6 +588,12 @@ enum LongOptions
 	OPTION_FREEZE,
 	OPTION_UNFREEZE,
 	OPTION_HOLD_POSE,
+	OPTION_GET_SCALE,
+	OPTION_SET_SCALE,
+	OPTION_SCALE_CLIENT,
+	OPTION_GET_FPS_DIVISOR,
+	OPTION_SET_FPS_DIVISOR,
+	OPTION_FPS_DIVISOR_CLIENT,
 };
 
 int
@@ -370,6 +608,7 @@ main(int argc, char *argv[])
 	bool freeze_val = false;
 	char *brightness;
 	const char *hold_pose = NULL;
+	const char *value = NULL;
 
 	static struct option long_options[] = {
 	    {"device", required_argument, NULL, OPTION_DEVICE},
@@ -378,12 +617,18 @@ main(int argc, char *argv[])
 	    {"freeze", required_argument, NULL, OPTION_FREEZE},
 	    {"unfreeze", required_argument, NULL, OPTION_UNFREEZE},
 	    {"hold-pose", optional_argument, NULL, OPTION_HOLD_POSE},
+	    {"get-scale", no_argument, NULL, OPTION_GET_SCALE},
+	    {"set-scale", required_argument, NULL, OPTION_SET_SCALE},
+	    {"scale-client", required_argument, NULL, OPTION_SCALE_CLIENT},
+	    {"get-fps-divisor", no_argument, NULL, OPTION_GET_FPS_DIVISOR},
+	    {"set-fps-divisor", required_argument, NULL, OPTION_SET_FPS_DIVISOR},
+	    {"fps-divisor-client", required_argument, NULL, OPTION_FPS_DIVISOR_CLIENT},
 	    {NULL, 0, NULL, 0},
 	};
 
 	int option_index = 0;
 	opterr = 0;
-	while ((c = getopt_long(argc, argv, "p:f:i:c", long_options, &option_index)) != -1) {
+	while ((c = getopt_long(argc, argv, "+p:f:i:c", long_options, &option_index)) != -1) {
 		switch (c) {
 		case 'p':
 			s_val = atoi(optarg);
@@ -428,6 +673,32 @@ main(int argc, char *argv[])
 			op_mode = MODE_HOLD_POSE;
 			break;
 		}
+		case OPTION_GET_SCALE: op_mode = MODE_GET_SCALE; break;
+		case OPTION_SET_SCALE: {
+			value = optarg;
+			op_mode = MODE_SET_SCALE;
+			break;
+		}
+		case OPTION_SCALE_CLIENT: {
+			// Takes two arguments: <id> <percent>.
+			s_val = atoi(optarg);
+			value = optind < argc ? argv[optind++] : NULL;
+			op_mode = MODE_SCALE_CLIENT;
+			break;
+		}
+		case OPTION_GET_FPS_DIVISOR: op_mode = MODE_GET_FPS_DIVISOR; break;
+		case OPTION_SET_FPS_DIVISOR: {
+			value = optarg;
+			op_mode = MODE_SET_FPS_DIVISOR;
+			break;
+		}
+		case OPTION_FPS_DIVISOR_CLIENT: {
+			// Takes two arguments: <id> <divisor>.
+			s_val = atoi(optarg);
+			value = optind < argc ? argv[optind++] : NULL;
+			op_mode = MODE_FPS_DIVISOR_CLIENT;
+			break;
+		}
 		case '?':
 			if (optopt == 's') {
 				PE("Option -s requires an id to set.\n");
@@ -445,6 +716,16 @@ main(int argc, char *argv[])
 				PE("    --unfreeze <id>: Resume live controller tracking for a client\n");
 				PE("    --hold-pose[=on|off]: Whether powered-off controllers hold their last pose "
 				   "(no value: print the current mode)\n");
+				PE("    --get-scale: Print the default render scale in percent\n");
+				PE("    --set-scale <percent>: Set the default render scale for all clients, in percent "
+				   "of the recommended pixel count as in SteamVR (10-500)\n");
+				PE("    --scale-client <id> <percent>: Set the render scale of one client "
+				   "(0: follow the default)\n");
+				PE("    --get-fps-divisor: Print the default frame divisor (apps render every Nth "
+				   "frame)\n");
+				PE("    --set-fps-divisor <N>: Set the default frame divisor for all clients (1-4)\n");
+				PE("    --fps-divisor-client <id> <N>: Set the frame divisor of one client "
+				   "(0: follow the default)\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -491,6 +772,12 @@ main(int argc, char *argv[])
 	case MODE_SET_BRIGHTNESS: exit(set_brightness(&ipc_c, device_val, brightness)); break;
 	case MODE_SET_CONTROLLER_FREEZE: exit(set_controller_freeze(&ipc_c, s_val, freeze_val)); break;
 	case MODE_HOLD_POSE: exit(hold_pose_when_off(&ipc_c, hold_pose)); break;
+	case MODE_GET_SCALE: exit(get_scale(&ipc_c)); break;
+	case MODE_SET_SCALE: exit(set_scale(&ipc_c, value)); break;
+	case MODE_SCALE_CLIENT: exit(scale_client(&ipc_c, s_val, value)); break;
+	case MODE_GET_FPS_DIVISOR: exit(get_fps_divisor(&ipc_c)); break;
+	case MODE_SET_FPS_DIVISOR: exit(set_fps_divisor(&ipc_c, value)); break;
+	case MODE_FPS_DIVISOR_CLIENT: exit(fps_divisor_client(&ipc_c, s_val, value)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}
 

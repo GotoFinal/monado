@@ -7,6 +7,7 @@
  */
 
 #include <util/u_pacing.h>
+#include <util/u_time.h>
 
 #include "catch_amalgamated.hpp"
 
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <iomanip>
 #include <queue>
+#include <vector>
 
 namespace {
 
@@ -600,4 +602,226 @@ TEST_CASE("u_pacing_compositor_display_timing keeps cadence without present info
 	}
 
 	u_pc_destroy(&upc);
+}
+
+
+/*
+ *
+ * App pacer.
+ *
+ */
+
+namespace {
+
+//! 90Hz.
+static constexpr int64_t app_display_period_ns = 11111111;
+
+/*!
+ * Simulates a compositor ticking at a fixed refresh rate feeding an app pacer,
+ * and an app that runs predict, wait, begin, deliver and GPU done every frame.
+ */
+struct AppPacerSim
+{
+	u_pacing_app *upa{nullptr};
+	MockClock clock;
+
+	int64_t first_vsync_ns{0};
+	int64_t next_tick_vsync_ns{0};
+
+	//! The compositor wakes up this long before the vsync it renders for.
+	int64_t compositor_lead_ns{5 * U_TIME_1MS_IN_NS};
+
+	std::vector<int64_t> display_times;
+	std::vector<int64_t> display_periods;
+
+	explicit AppPacerSim(u_pacing_app_factory *upaf)
+	{
+		u_paf_create(upaf, &upa);
+		REQUIRE(upa != nullptr);
+
+		clock.advance(1ms);
+		first_vsync_ns = clock.now() + 3 * app_display_period_ns;
+		next_tick_vsync_ns = first_vsync_ns;
+
+		// The multi compositor gives the pacer the last timings when created.
+		tickCompositor(next_tick_vsync_ns);
+		next_tick_vsync_ns += app_display_period_ns;
+	}
+
+	~AppPacerSim()
+	{
+		u_pa_destroy(&upa);
+	}
+
+	void
+	tickCompositor(int64_t vsync_ns)
+	{
+		u_pa_info(upa, vsync_ns, app_display_period_ns, compositor_lead_ns);
+	}
+
+	//! Advance time, letting the compositor tick for every vsync it would have woken up for.
+	void
+	advanceTo(int64_t when_ns)
+	{
+		while (next_tick_vsync_ns - compositor_lead_ns <= when_ns) {
+			if (clock.now() < next_tick_vsync_ns - compositor_lead_ns) {
+				clock.advance_to(next_tick_vsync_ns - compositor_lead_ns);
+			}
+			tickCompositor(next_tick_vsync_ns);
+			next_tick_vsync_ns += app_display_period_ns;
+		}
+		if (clock.now() < when_ns) {
+			clock.advance_to(when_ns);
+		}
+	}
+
+	void
+	doFrame(unanoseconds cpu, unanoseconds draw, unanoseconds gpu)
+	{
+		int64_t frame_id = -1;
+		int64_t wake_up_time_ns = 0;
+		int64_t predicted_display_time_ns = 0;
+		int64_t predicted_display_period_ns = 0;
+
+		int64_t now_ns = clock.now();
+		u_pa_predict(upa, now_ns, &frame_id, &wake_up_time_ns, &predicted_display_time_ns,
+		             &predicted_display_period_ns);
+
+		CHECK(predicted_display_time_ns > now_ns);
+		CHECK(wake_up_time_ns < predicted_display_time_ns);
+
+		advanceTo(wake_up_time_ns);
+		u_pa_mark_point(upa, frame_id, U_TIMING_POINT_WAKE_UP, clock.now());
+
+		advanceTo(clock.now() + cpu.count());
+		u_pa_mark_point(upa, frame_id, U_TIMING_POINT_BEGIN, clock.now());
+
+		advanceTo(clock.now() + draw.count());
+		u_pa_mark_delivered(upa, frame_id, clock.now(), predicted_display_time_ns);
+
+		advanceTo(clock.now() + gpu.count());
+		u_pa_mark_gpu_done(upa, frame_id, clock.now());
+
+		display_times.push_back(predicted_display_time_ns);
+		display_periods.push_back(predicted_display_period_ns);
+	}
+
+	void
+	run(int frames, unanoseconds cpu = 1ms, unanoseconds draw = 2ms, unanoseconds gpu = 2ms)
+	{
+		for (int i = 0; i < frames; i++) {
+			doFrame(cpu, draw, gpu);
+		}
+	}
+
+	//! Check the last @p count frames are on the vsync grid and exactly @p n vsyncs apart.
+	void
+	checkCadence(size_t count, int64_t n)
+	{
+		REQUIRE(display_times.size() > count);
+		for (size_t i = display_times.size() - count; i < display_times.size(); i++) {
+			INFO("frame " << i);
+			int64_t from_first = display_times[i] - first_vsync_ns;
+			CHECK(from_first % app_display_period_ns == 0);
+			CHECK(display_times[i] - display_times[i - 1] == n * app_display_period_ns);
+			CHECK(display_periods[i] == n * app_display_period_ns);
+		}
+	}
+};
+
+} // namespace
+
+TEST_CASE("u_pacing_app_frame_divisor")
+{
+	u_pacing_app_factory *upaf = nullptr;
+	REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
+	REQUIRE(upaf != nullptr);
+
+	SECTION("Divisor 1 matches a pacer without divisor set")
+	{
+		AppPacerSim plain(upaf);
+		AppPacerSim one(upaf);
+		u_pa_set_frame_divisor(one.upa, 1);
+
+		plain.run(60);
+		one.run(60);
+
+		CHECK(plain.display_times == one.display_times);
+		CHECK(plain.display_periods == one.display_periods);
+		plain.checkCadence(40, 1);
+	}
+
+	SECTION("Divisor 2, 3 and 4 give a stable every-Nth-vsync cadence")
+	{
+		for (int64_t n = 2; n <= U_PACING_APP_MAX_FRAME_DIVISOR; n++) {
+			INFO("divisor " << n);
+			AppPacerSim sim(upaf);
+			u_pa_set_frame_divisor(sim.upa, (uint32_t)n);
+			sim.run(60);
+			sim.checkCadence(50, n);
+		}
+	}
+
+	SECTION("Stable cadence regardless of compositor phase")
+	{
+		for (int64_t lead_ms = 1; lead_ms <= 10; lead_ms++) {
+			INFO("compositor lead " << lead_ms << "ms");
+			AppPacerSim sim(upaf);
+			sim.compositor_lead_ns = lead_ms * U_TIME_1MS_IN_NS;
+			u_pa_set_frame_divisor(sim.upa, 2);
+			sim.run(60);
+			sim.checkCadence(50, 2);
+		}
+	}
+
+	SECTION("Out of range values are clamped")
+	{
+		AppPacerSim zero(upaf);
+		u_pa_set_frame_divisor(zero.upa, 0);
+		zero.run(40);
+		zero.checkCadence(30, 1);
+
+		AppPacerSim big(upaf);
+		u_pa_set_frame_divisor(big.upa, 100);
+		big.run(40);
+		big.checkCadence(30, U_PACING_APP_MAX_FRAME_DIVISOR);
+	}
+
+	SECTION("Changing the divisor at runtime")
+	{
+		AppPacerSim sim(upaf);
+		sim.run(30);
+		sim.checkCadence(20, 1);
+
+		u_pa_set_frame_divisor(sim.upa, 3);
+		sim.run(30);
+		sim.checkCadence(25, 3);
+
+		u_pa_set_frame_divisor(sim.upa, 2);
+		sim.run(30);
+		sim.checkCadence(25, 2);
+
+		u_pa_set_frame_divisor(sim.upa, 1);
+		sim.run(30);
+		sim.checkCadence(25, 1);
+	}
+
+	SECTION("Slow app keeps a stable cadence and skips whole app periods")
+	{
+		// More than one display period of GPU time, but less than two.
+		AppPacerSim sim(upaf);
+		u_pa_set_frame_divisor(sim.upa, 2);
+		sim.run(60, 2ms, 9ms, 12ms);
+
+		for (size_t i = sim.display_times.size() - 40; i < sim.display_times.size(); i++) {
+			INFO("frame " << i);
+			int64_t diff_ns = sim.display_times[i] - sim.display_times[i - 1];
+			CHECK((sim.display_times[i] - sim.first_vsync_ns) % app_display_period_ns == 0);
+			CHECK(diff_ns >= 2 * app_display_period_ns);
+			CHECK(diff_ns % (2 * app_display_period_ns) == 0);
+			CHECK(sim.display_periods[i] == 2 * app_display_period_ns);
+		}
+	}
+
+	u_paf_destroy(&upaf);
 }

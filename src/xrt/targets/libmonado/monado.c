@@ -1081,3 +1081,73 @@ mnd_root_set_chroma_key_params(
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}
 }
+
+mnd_result_t
+mnd_root_get_default_view_scale(mnd_root_t *root, float *out_percent)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_percent);
+
+	xrt_result_t r = ipc_call_system_get_default_view_scale(&root->ipc_c, out_percent);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get default view scale.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_set_default_view_scale(mnd_root_t *root, float percent)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t r = ipc_call_system_set_default_view_scale(&root->ipc_c, percent);
+	switch (r) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT: PE("View scale %f out of range.\n", percent); return MND_ERROR_INVALID_VALUE;
+	default: PE("Failed to set default view scale.\n"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_default_frame_divisor(mnd_root_t *root, uint32_t *out_divisor)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_divisor);
+
+	xrt_result_t r = ipc_call_system_get_default_frame_divisor(&root->ipc_c, out_divisor);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get default frame divisor.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_set_default_frame_divisor(mnd_root_t *root, uint32_t divisor)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t r = ipc_call_system_set_default_frame_divisor(&root->ipc_c, divisor);
+	switch (r) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT: PE("Frame divisor %u out of range.\n", divisor); return MND_ERROR_INVALID_VALUE;
+	default: PE("Failed to set default frame divisor.\n"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_set_client_frame_divisor(mnd_root_t *root, uint32_t client_id, uint32_t divisor)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_CLIENT_ID(client_id);
+
+	xrt_result_t r = ipc_call_system_set_client_frame_divisor(&root->ipc_c, client_id, divisor);
+	switch (r) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT: PE("Frame divisor %u out of range.\n", divisor); return MND_ERROR_INVALID_VALUE;
+	default: PE("Failed to set frame divisor for client id: %u.\n", client_id); return MND_ERROR_OPERATION_FAILED;
+	}
+}

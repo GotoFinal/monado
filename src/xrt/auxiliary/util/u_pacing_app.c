@@ -32,6 +32,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(immediate_wait_frame_return_below_refresh,
 DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
                            "U_PACING_APP_ALIGN_PREDICTED_DISPLAY_TIME_TO_APP_PERIOD",
                            false)
+DEBUG_GET_ONCE_NUM_OPTION(frame_divisor, "U_PACING_APP_FRAME_DIVISOR", 1)
 
 #define UPA_LOG_T(...) U_LOG_IFL_T(debug_get_log_option_log_level(), __VA_ARGS__)
 #define UPA_LOG_D(...) U_LOG_IFL_D(debug_get_log_option_log_level(), __VA_ARGS__)
@@ -127,6 +128,13 @@ struct pacing_app
 	uint32_t next_frame;
 
 	int64_t frame_counter;
+
+	/*!
+	 * Frame rate cap, the app renders at most every Nth display frame. Set
+	 * from any thread via @ref u_pacing_app::set_frame_divisor, read once
+	 * per predict call. Always in [1, U_PACING_APP_MAX_FRAME_DIVISOR].
+	 */
+	xrt_atomic_s32_t frame_divisor;
 
 	/*!
 	 * Minimum calculated frame (total app time). Min app time lets you add
@@ -288,11 +296,33 @@ total_app_and_compositor_time_ns(const struct pacing_app *pa)
 	return total_app_time_ns(pa) + total_compositor_time_ns(pa);
 }
 
-static int64_t
-calc_app_period(const struct pacing_app *pa, int64_t display_period_ns)
+static uint32_t
+clamp_frame_divisor(int64_t divisor)
 {
-	// Calculate the using both values separately.
-	int64_t app_period_ns = display_period_ns;
+	if (divisor < 1) {
+		return 1;
+	}
+	if (divisor > U_PACING_APP_MAX_FRAME_DIVISOR) {
+		return U_PACING_APP_MAX_FRAME_DIVISOR;
+	}
+	return (uint32_t)divisor;
+}
+
+static uint32_t
+get_frame_divisor(const struct pacing_app *pa)
+{
+	return clamp_frame_divisor(xrt_atomic_s32_load((xrt_atomic_s32_t *)&pa->frame_divisor));
+}
+
+static int64_t
+calc_app_period(const struct pacing_app *pa, int64_t display_period_ns, uint32_t frame_divisor)
+{
+	/*
+	 * The frame divisor sets the minimum app period, with a divisor of
+	 * one this is the display period, which is the behaviour without a
+	 * frame rate cap.
+	 */
+	int64_t app_period_ns = display_period_ns * (int64_t)frame_divisor;
 
 	/*
 	 * We can either limit the application to a calculated frame rate that
@@ -345,6 +375,65 @@ predict_display_time(const struct pacing_app *pa, int64_t now_ns, int64_t displa
 	// Have to have enough time to perform app work.
 	while ((val - app_and_compositor_time_ns) <= now_ns) {
 		val += period_ns;
+	}
+
+	return val;
+}
+
+/*!
+ * Predict display time when the app has a frame divisor larger than one.
+ *
+ * The plain @ref predict_display_time starts counting from the compositor's
+ * latest predicted display time, which moves one display period every
+ * compositor frame, so stepping from it by the app period gives a result
+ * whose phase depends on when the app happened to call in. Here the next
+ * display time is instead anchored to the last returned one (one app period
+ * later), snapped onto the compositor's current vsync grid to absorb drift,
+ * and whenever we have to skip ahead we always skip whole app periods. This
+ * keeps the app on a stable every-Nth-vsync rhythm, and the compositor
+ * reprojects the latched frame on the vsyncs in between.
+ */
+static int64_t
+predict_display_time_with_cadence(const struct pacing_app *pa,
+                                  int64_t now_ns,
+                                  int64_t display_period_ns,
+                                  int64_t app_period_ns)
+{
+	// Total app and compositor time to produce a frame
+	int64_t app_and_compositor_time_ns = total_app_and_compositor_time_ns(pa);
+
+	// The next display time of the compositor, never return anything before it.
+	int64_t next_display_ns = last_sample_displayed(pa);
+
+	// Last display time we returned to the app, zero if none yet.
+	int64_t last_returned_ns = last_return_predicted_display(pa);
+
+	int64_t val = next_display_ns;
+
+	// Only keep the old cadence if it isn't too stale, otherwise start a new one.
+	int64_t target_ns = last_returned_ns + app_period_ns;
+	if (last_returned_ns > 0 && target_ns >= next_display_ns - app_period_ns) {
+		// Snap the target onto the compositor's current vsync grid.
+		int64_t diff_ns = target_ns - next_display_ns;
+		int64_t half_ns = display_period_ns / 2;
+		int64_t k = diff_ns >= 0 ? (diff_ns + half_ns) / display_period_ns
+		                         : -((-diff_ns + half_ns) / display_period_ns);
+		val = next_display_ns + k * display_period_ns;
+
+		// We fell behind, skip whole app periods to keep the phase.
+		while (val < next_display_ns) {
+			val += app_period_ns;
+		}
+	}
+
+	// Return a time after the last returned display time, see predict_display_time.
+	while (val <= last_returned_ns + (app_period_ns / 2)) {
+		val += app_period_ns;
+	}
+
+	// Have to have enough time to perform app work, skip whole app periods.
+	while ((val - app_and_compositor_time_ns) <= now_ns) {
+		val += app_period_ns;
 	}
 
 	return val;
@@ -494,9 +583,16 @@ pa_predict(struct u_pacing_app *upa,
 		display_period_ns = U_TIME_1MS_IN_NS * 16; // Sure
 	}
 
-	int64_t app_period_ns = calc_app_period(pa, display_period_ns);
+	uint32_t frame_divisor = get_frame_divisor(pa);
 
-	int64_t predict_ns = predict_display_time(pa, now_ns, display_period_ns, app_period_ns);
+	int64_t app_period_ns = calc_app_period(pa, display_period_ns, frame_divisor);
+
+	int64_t predict_ns;
+	if (frame_divisor > 1) {
+		predict_ns = predict_display_time_with_cadence(pa, now_ns, display_period_ns, app_period_ns);
+	} else {
+		predict_ns = predict_display_time(pa, now_ns, display_period_ns, app_period_ns);
+	}
 	// How long we think the frame should take.
 	int64_t frame_time_ns = total_app_time_ns(pa);
 	// When should the client wake up.
@@ -736,6 +832,24 @@ pa_info(struct u_pacing_app *upa,
 }
 
 static void
+pa_set_frame_divisor(struct u_pacing_app *upa, uint32_t divisor)
+{
+	struct pacing_app *pa = pacing_app(upa);
+
+	uint32_t clamped = clamp_frame_divisor(divisor);
+	if (clamped != divisor) {
+		UPA_LOG_W("Frame divisor %u out of range, clamped to %u", divisor, clamped);
+	}
+
+	uint32_t old = get_frame_divisor(pa);
+	xrt_atomic_s32_store(&pa->frame_divisor, (int32_t)clamped);
+
+	if (old != clamped) {
+		UPA_LOG_I("Session %" PRIi64 ": frame divisor %u -> %u", pa->session_id, old, clamped);
+	}
+}
+
+static void
 pa_destroy(struct u_pacing_app *upa)
 {
 	u_var_remove_root(upa);
@@ -756,7 +870,9 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 	pa->base.retired = pa_retired;
 	pa->base.info = pa_info;
 	pa->base.destroy = pa_destroy;
+	pa->base.set_frame_divisor = pa_set_frame_divisor;
 	pa->session_id = session_id;
+	pa->frame_divisor = (int32_t)clamp_frame_divisor(debug_get_num_option_frame_divisor());
 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
 	pa->app.draw_time_ns = U_TIME_1MS_IN_NS * 2;
 
@@ -786,6 +902,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 	u_var_add_ro_i64_ns(pa, &pa->app.cpu_time_ns, "CPU time");
 	u_var_add_ro_i64_ns(pa, &pa->app.draw_time_ns, "Draw time");
 	u_var_add_ro_i64_ns(pa, &pa->app.gpu_time_ns, "GPU time");
+	u_var_add_ro_i32(pa, (int32_t *)&pa->frame_divisor, "Frame divisor");
 
 	*out_upa = &pa->base;
 

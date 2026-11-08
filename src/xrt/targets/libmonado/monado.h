@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 11
+#define MND_API_VERSION_MINOR 12
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -836,6 +836,95 @@ mnd_root_set_device_brightness(mnd_root_t *root, uint32_t device_index, float br
 mnd_result_t
 mnd_root_set_chroma_key_params(
     mnd_root_t *root, struct mnd_colour_hsv hsv_min, struct mnd_colour_hsv hsv_max, float curve, float despill);
+
+/*!
+ * Get the default render scale applied to clients, in percent of the pixel
+ * count of the system compositor's recommended view size (100 = the system
+ * recommendation). While a change is being carried out this is the requested
+ * scale, afterwards the applied one, which is lower if the requested one did
+ * not fit into the GPU memory.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root             The libmonado state.
+ * @param[out] out_percent Pointer to populate with the scale in percent.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_default_view_scale(mnd_root_t *root, float *out_percent);
+
+/*!
+ * Set the default render scale applied to clients, in percent of the pixel
+ * count of the system compositor's recommended view size, as SteamVR's render
+ * resolution: 100 = the system recommendation, 200 = twice the pixels, which
+ * is 1.41 times the width and the height. The resulting size never exceeds
+ * the system's maximum. The call returns at once, the service applies the
+ * change a moment after the last request and may settle on a lower scale if
+ * the GPU memory does not hold the requested one, see
+ * @ref mnd_root_get_default_view_scale. It is applied to every
+ * client that connects afterwards, and re-applied to all connected clients
+ * that don't have a per-client recommendation set with
+ * @ref mnd_root_set_client_recommended_view_config. Clients with
+ * XR_EXT_view_configuration_views_change get notified, others pick it up the
+ * next time they query the view configuration outside of a session.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root    The libmonado state.
+ * @param percent The scale in percent, in the range [10, 500].
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if out of range
+ */
+mnd_result_t
+mnd_root_set_default_view_scale(mnd_root_t *root, float percent);
+
+/*!
+ * Get the default frame divisor applied to clients, a divisor of N means
+ * clients render every Nth display frame and the compositor reprojects in
+ * between, 1 means no frame rate cap.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root             The libmonado state.
+ * @param[out] out_divisor Pointer to populate with the frame divisor.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_default_frame_divisor(mnd_root_t *root, uint32_t *out_divisor);
+
+/*!
+ * Set the default frame divisor applied to clients, see
+ * @ref mnd_root_get_default_frame_divisor. It is applied to every client
+ * that creates a session afterwards, and to all connected clients that don't
+ * have a per-client divisor set with @ref mnd_root_set_client_frame_divisor.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root    The libmonado state.
+ * @param divisor The frame divisor, in the range [1, 4].
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if out of range
+ */
+mnd_result_t
+mnd_root_set_default_frame_divisor(mnd_root_t *root, uint32_t divisor);
+
+/*!
+ * Set the frame divisor of a single client, overriding the default set with
+ * @ref mnd_root_set_default_frame_divisor.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root      The libmonado state.
+ * @param client_id ID of the client to set the frame divisor for.
+ * @param divisor   The frame divisor in the range [1, 4], or 0 to clear the
+ *                  override so the client follows the default again.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if out of range
+ */
+mnd_result_t
+mnd_root_set_client_frame_divisor(mnd_root_t *root, uint32_t client_id, uint32_t divisor);
 
 #ifdef __cplusplus
 }

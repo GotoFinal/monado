@@ -507,6 +507,9 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
 	ics->xs = xs;
 	ics->xc = xcn != NULL ? &xcn->base : NULL;
 
+	// Apply the client's frame rate cap, does nothing without a compositor.
+	ipc_server_apply_frame_divisor_to_new_compositor(ics);
+
 	if (ics->xc != NULL) {
 		xrt_syscomp_set_state(                 //
 		    ics->server->xsysc,                //
@@ -1734,6 +1737,36 @@ ipc_handle_system_set_client_recommended_view_config(volatile struct ipc_client_
 	struct ipc_server *s = _ics->server;
 
 	return ipc_server_set_client_recommended_view_config(s, client_id, view_type, recommended_view_config);
+}
+
+xrt_result_t
+ipc_handle_system_get_default_view_scale(volatile struct ipc_client_state *_ics, float *out_percent)
+{
+	return ipc_server_get_default_view_scale(_ics->server, out_percent);
+}
+
+xrt_result_t
+ipc_handle_system_set_default_view_scale(volatile struct ipc_client_state *_ics, float percent)
+{
+	return ipc_server_set_default_view_scale(_ics->server, percent);
+}
+
+xrt_result_t
+ipc_handle_system_get_default_frame_divisor(volatile struct ipc_client_state *_ics, uint32_t *out_divisor)
+{
+	return ipc_server_get_default_frame_divisor(_ics->server, out_divisor);
+}
+
+xrt_result_t
+ipc_handle_system_set_default_frame_divisor(volatile struct ipc_client_state *_ics, uint32_t divisor)
+{
+	return ipc_server_set_default_frame_divisor(_ics->server, divisor);
+}
+
+xrt_result_t
+ipc_handle_system_set_client_frame_divisor(volatile struct ipc_client_state *_ics, uint32_t client_id, uint32_t divisor)
+{
+	return ipc_server_set_client_frame_divisor(_ics->server, client_id, divisor);
 }
 
 

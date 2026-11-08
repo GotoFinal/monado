@@ -28,6 +28,9 @@
 #include "util/u_process.h"
 #include "util/u_debug_gui.h"
 #include "util/u_pretty_print.h"
+#include "util/u_pacing.h"
+
+#include "math/m_api.h"
 
 #include "util/u_git_tag.h"
 
@@ -49,6 +52,7 @@
 #include <string.h>
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 
 #if defined(XRT_OS_WINDOWS)
 #include <timeapi.h>
@@ -64,6 +68,55 @@
 DEBUG_GET_ONCE_BOOL_OPTION(exit_when_idle, "IPC_EXIT_WHEN_IDLE", false)
 DEBUG_GET_ONCE_NUM_OPTION(exit_when_idle_delay_ms, "IPC_EXIT_WHEN_IDLE_DELAY_MS", 5000)
 DEBUG_GET_ONCE_LOG_OPTION(ipc_log, "IPC_LOG", U_LOGGING_INFO)
+DEBUG_GET_ONCE_FLOAT_OPTION(app_view_scale_percent, "XRT_COMPOSITOR_APP_VIEW_SCALE_PERCENT", 100.0f)
+DEBUG_GET_ONCE_NUM_OPTION(app_frame_divisor, "U_PACING_APP_FRAME_DIVISOR", 1)
+DEBUG_GET_ONCE_FLOAT_OPTION(view_scale_dip_percent, "IPC_VIEW_SCALE_DIP_PERCENT", 6.25f)
+DEBUG_GET_ONCE_BOOL_OPTION(view_scale_vram_guard, "IPC_VIEW_SCALE_VRAM_GUARD", true)
+DEBUG_GET_ONCE_BOOL_OPTION(view_scale_dip_always, "IPC_VIEW_SCALE_DIP_ALWAYS", false)
+
+/*
+ * Range of the default render scale. As in SteamVR it is a percentage of the
+ * pixel count of the system recommended view size, so each side of a view is
+ * scaled by its square root: 150% is 1.22 times the width and the height.
+ */
+#define IPC_VIEW_SCALE_MIN_PERCENT (10.0f)
+#define IPC_VIEW_SCALE_MAX_PERCENT (500.0f)
+
+/*
+ * Carrying out a change of the default view scale, see view_scale_change_run.
+ */
+
+//! A request is carried out once no new one came in for this long.
+#define IPC_VIEW_SCALE_DEBOUNCE_NS ((int64_t)250 * U_TIME_1MS_IN_NS)
+//! How often the worker looks at the GPU memory and for new requests.
+#define IPC_VIEW_SCALE_POLL_NS ((int64_t)25 * U_TIME_1MS_IN_NS)
+//! Without free memory rising by @ref IPC_VIEW_SCALE_REACTION_BYTES in this time the apps don't follow size changes.
+#define IPC_VIEW_SCALE_REACTION_NS ((int64_t)600 * U_TIME_1MS_IN_NS)
+//! The apps are done freeing memory when it has not risen for this long.
+#define IPC_VIEW_SCALE_SETTLE_NS ((int64_t)200 * U_TIME_1MS_IN_NS)
+//! Shortest stay at the low resolution: VRChat frees its render targets about 300 ms after the new size.
+#define IPC_VIEW_SCALE_DIP_MIN_NS ((int64_t)450 * U_TIME_1MS_IN_NS)
+//! Longest stay at the low resolution.
+#define IPC_VIEW_SCALE_DIP_MAX_NS ((int64_t)2500 * U_TIME_1MS_IN_NS)
+//! Stay at the low resolution when the GPU memory can't be read.
+#define IPC_VIEW_SCALE_DIP_BLIND_NS ((int64_t)700 * U_TIME_1MS_IN_NS)
+//! How long after a change the resulting memory use is logged.
+#define IPC_VIEW_SCALE_REPORT_NS ((int64_t)1500 * U_TIME_1MS_IN_NS)
+#define IPC_VIEW_SCALE_REACTION_BYTES (64ull * 1024 * 1024)
+#define IPC_VIEW_SCALE_GROWTH_BYTES (16ull * 1024 * 1024)
+//! Less freed memory than this is not enough to estimate anything from.
+#define IPC_VIEW_SCALE_MIN_MEASURE_BYTES (256ull * 1024 * 1024)
+//! GPU memory left alone by the estimate.
+#define IPC_VIEW_SCALE_RESERVE_BYTES (1024ull * 1024 * 1024)
+//! Apps were seen to need up to a third more per pixel at a larger size than at a smaller one.
+#define IPC_VIEW_SCALE_ESTIMATE_FACTOR (1.5)
+//! What the apps are taken to need per 100% of scale before anything was measured: VRChat with 8x MSAA took 5.4 GiB.
+#define IPC_VIEW_SCALE_UNMEASURED_BYTES_PER_UNIT (6.0 * 1024.0 * 1024.0 * 1024.0)
+//! A change of less than this much of the scale says too little about the memory per unit of scale.
+#define IPC_VIEW_SCALE_MIN_MEASURE_UNITS (0.1)
+
+static void *
+view_scale_change_thread(void *ptr);
 
 /*
  * "XRT_NO_STDIN" option disables stdin and prevents monado-service from terminating.
@@ -173,6 +226,10 @@ static void
 teardown_all(struct ipc_server *s)
 {
 	u_var_remove_root(s);
+
+	// Uses the clients and the system compositor.
+	os_thread_helper_destroy(&s->view_scale_change.oth);
+	s->view_scale_change.started = false;
 
 	// Client threads reference the resources destroyed below; wait them out first.
 	ipc_server_stop_and_join_client_threads(s);
@@ -309,6 +366,14 @@ init_all(struct ipc_server *s,
 		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
 	}
 
+	// Started further down, teardown_all destroys it either way.
+	ret = os_thread_helper_init(&s->view_scale_change.oth);
+	if (ret < 0) {
+		IPC_ERROR(s, "View scale change thread helper failed to init!");
+		os_mutex_destroy(&s->global_state.lock);
+		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
+	}
+
 	/*!
 	 * @todo NULL is also returned when the pidfile can't be created, for example without a runtime dir, which is
 	 * then reported as an already running service.
@@ -328,6 +393,27 @@ init_all(struct ipc_server *s,
 	uint64_t delay_ms = debug_get_num_option_exit_when_idle_delay_ms();
 	s->exit_when_idle_delay_ns = delay_ms * U_TIME_1MS_IN_NS;
 
+	// Runtime controllable client defaults, see monado-ctl.
+	float view_scale = debug_get_float_option_app_view_scale_percent();
+	if (!isfinite(view_scale)) {
+		view_scale = 100.0f;
+	}
+	if (view_scale < IPC_VIEW_SCALE_MIN_PERCENT || view_scale > IPC_VIEW_SCALE_MAX_PERCENT) {
+		float clamped = CLAMP(view_scale, IPC_VIEW_SCALE_MIN_PERCENT, IPC_VIEW_SCALE_MAX_PERCENT);
+		IPC_WARN(s, "XRT_COMPOSITOR_APP_VIEW_SCALE_PERCENT=%.1f out of range, using %.1f", view_scale, clamped);
+		view_scale = clamped;
+	}
+	s->client_defaults.view_scale_percent = view_scale;
+	s->view_scale_change.reported_percent = view_scale;
+
+	long divisor = debug_get_num_option_app_frame_divisor();
+	if (divisor < 1 || divisor > U_PACING_APP_MAX_FRAME_DIVISOR) {
+		long clamped = CLAMP(divisor, 1, U_PACING_APP_MAX_FRAME_DIVISOR);
+		IPC_WARN(s, "U_PACING_APP_FRAME_DIVISOR=%ld out of range, using %ld", divisor, clamped);
+		divisor = clamped;
+	}
+	s->client_defaults.frame_divisor = (uint32_t)divisor;
+
 	// See the comment in ipc_server.h for more details.
 	const int64_t offset = (int64_t)(42 * 60) * U_TIME_1S_IN_NS;
 	s->start_of_time_timestamp_ns = os_monotonic_get_ns() - offset;
@@ -343,6 +429,14 @@ init_all(struct ipc_server *s,
 
 	// Never fails, do this second last.
 	init_server_state(s);
+
+	// Without the worker a change of the default view scale is applied at once.
+	ret = os_thread_helper_start(&s->view_scale_change.oth, view_scale_change_thread, s);
+	if (ret < 0) {
+		IPC_WARN(s, "Failed to start the view scale change thread, changes are applied without checks");
+	} else {
+		s->view_scale_change.started = true;
+	}
 
 	u_var_add_root(s, "IPC Server", false);
 	u_var_add_log_level(s, &s->log_level, "Log level");
@@ -764,6 +858,113 @@ get_client_view_config_locked(struct ipc_server *s,
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Calculate a recommended view configuration that is @p percent of the system
+ * compositor's recommendation, never exceeding the system's max.
+ */
+static void
+calc_scaled_view_config(const struct xrt_view_config *view_config,
+                        float percent,
+                        struct xrt_recommended_view_config *out_recommended)
+{
+	(*out_recommended) = (struct xrt_recommended_view_config){
+	    .valid = true,
+	    .view_count = view_config->view_count,
+	};
+
+	// Percent of the pixel count, see IPC_VIEW_SCALE_MIN_PERCENT.
+	const double scale = sqrt((double)percent / 100.0);
+
+	for (uint32_t i = 0; i < view_config->view_count && i < XRT_MAX_VIEWS; i++) {
+		const struct xrt_view_config_properties *props = &view_config->views[i];
+
+		double w = (double)props->recommended.width_pixels * scale + 0.5;
+		double h = (double)props->recommended.height_pixels * scale + 0.5;
+
+		out_recommended->views[i] = (struct xrt_recommended_view_config_view){
+		    .width_pixels = CLAMP((uint32_t)w, 1u, MAX(props->max.width_pixels, 1u)),
+		    .height_pixels = CLAMP((uint32_t)h, 1u, MAX(props->max.height_pixels, 1u)),
+		    .sample_count = MIN(props->recommended.sample_count, props->max.sample_count),
+		};
+	}
+}
+
+/*!
+ * Set the recommendation of every view type of the given app system to
+ * @p percent of the system recommendation. At 100 percent the recommendation
+ * is cleared, so the client uses the plain system recommendation. Each set
+ * queues a recommended-view-configuration-changed event on the app system.
+ */
+static void
+apply_view_scale_to_app_system_locked(struct ipc_server *s, struct xrt_app_system *xasys, float percent)
+{
+	if (s->xsysc == NULL || xasys == NULL) {
+		return;
+	}
+
+	const struct xrt_system_compositor_info *info = &s->xsysc->info;
+
+	for (uint32_t i = 0; i < info->view_type_count; i++) {
+		enum xrt_view_type view_type = info->view_types[i];
+
+		struct xrt_recommended_view_config recommended = {
+		    .valid = false,
+		};
+
+		if (percent != 100.0f) {
+			struct xrt_view_config view_config;
+			xrt_result_t xret = xrt_syscomp_get_view_config(s->xsysc, view_type, &view_config);
+			if (xret != XRT_SUCCESS) {
+				IPC_WARN(s, "Failed to get view config for view type '%d', error: '%s'", view_type,
+				         u_str_xrt_result_or_null(xret));
+				continue;
+			}
+
+			calc_scaled_view_config(&view_config, percent, &recommended);
+		}
+
+		xrt_result_t xret = xrt_app_system_set_recommended_view_configuration(xasys, view_type, &recommended);
+		if (xret != XRT_SUCCESS) {
+			IPC_WARN(s, "Failed to set recommended view config for view type '%d', error: '%s'", view_type,
+			         u_str_xrt_result_or_null(xret));
+		}
+	}
+}
+
+static void
+apply_view_scale_to_client_locked(struct ipc_server *s, volatile struct ipc_client_state *ics, float percent)
+{
+	for (uint32_t i = 0; i < ARRAY_SIZE(ics->objects.xasys); i++) {
+		apply_view_scale_to_app_system_locked(s, ics->objects.xasys[i], percent);
+	}
+}
+
+static uint32_t
+get_client_frame_divisor_locked(struct ipc_server *s, volatile struct ipc_client_state *ics)
+{
+	if (ics->frame_divisor_override != 0) {
+		return ics->frame_divisor_override;
+	}
+
+	return s->client_defaults.frame_divisor;
+}
+
+static void
+apply_frame_divisor_to_client_locked(struct ipc_server *s, volatile struct ipc_client_state *ics)
+{
+	if (s->xsysc == NULL || ics->xc == NULL) {
+		return;
+	}
+
+	uint32_t divisor = get_client_frame_divisor_locked(s, ics);
+
+	xrt_result_t xret = xrt_syscomp_set_frame_divisor(s->xsysc, ics->xc, divisor);
+	if (xret != XRT_SUCCESS) {
+		IPC_WARN(s, "Failed to set frame divisor %u for client '%u', error: '%s'", divisor,
+		         ics->client_state.id, u_str_xrt_result_or_null(xret));
+	}
+}
+
 static xrt_result_t
 set_client_recommended_view_config_locked(struct ipc_server *s,
                                           uint32_t client_id,
@@ -773,6 +974,16 @@ set_client_recommended_view_config_locked(struct ipc_server *s,
 	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
 	if (ics == NULL) {
 		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	/*
+	 * An invalid recommendation clears the per-client override, the client
+	 * then follows the server's default view scale again.
+	 */
+	if (!recommended_view_config->valid) {
+		ics->view_config_overridden = false;
+		apply_view_scale_to_client_locked(s, ics, s->client_defaults.view_scale_percent);
+		return XRT_SUCCESS;
 	}
 
 	for (uint32_t i = 0; i < ARRAY_SIZE(ics->objects.xasys); i++) {
@@ -791,6 +1002,9 @@ set_client_recommended_view_config_locked(struct ipc_server *s,
 			    client_id, view_type, u_str_xrt_result_or_null(xret));
 			return xret;
 		}
+
+		// Changes to the default view scale no longer apply to this client.
+		ics->view_config_overridden = true;
 
 		// Only set the first system's view config
 		break;
@@ -959,6 +1173,558 @@ ipc_server_set_client_recommended_view_config(struct ipc_server *s,
 	os_mutex_unlock(&s->global_state.lock);
 
 	return xret;
+}
+
+/*
+ *
+ * Changing the default view scale.
+ *
+ */
+
+//! The pixel count at @p percent, in units of the one at 100%.
+static double
+view_scale_unit(float percent)
+{
+	return (double)percent / 100.0;
+}
+
+static double
+bytes_to_gib(uint64_t bytes)
+{
+	return (double)bytes / (1024.0 * 1024.0 * 1024.0);
+}
+
+static bool
+view_scale_get_free_gpu_memory(struct ipc_server *s, uint64_t *out_bytes)
+{
+	if (s->xsysc == NULL) {
+		return false;
+	}
+
+	struct xrt_gpu_memory_info info = {0};
+	if (xrt_syscomp_get_gpu_memory_info(s->xsysc, &info) != XRT_SUCCESS) {
+		return false;
+	}
+
+	*out_bytes = info.available_bytes;
+
+	return true;
+}
+
+/*!
+ * Size of the first view at @p percent, for the log.
+ */
+static void
+view_scale_get_view_size(struct ipc_server *s, float percent, uint32_t *out_w, uint32_t *out_h)
+{
+	*out_w = 0;
+	*out_h = 0;
+
+	if (s->xsysc == NULL || s->xsysc->info.view_type_count == 0) {
+		return;
+	}
+
+	struct xrt_view_config view_config;
+	if (xrt_syscomp_get_view_config(s->xsysc, s->xsysc->info.view_types[0], &view_config) != XRT_SUCCESS) {
+		return;
+	}
+
+	struct xrt_recommended_view_config recommended;
+	calc_scaled_view_config(&view_config, percent, &recommended);
+	if (recommended.view_count > 0) {
+		*out_w = recommended.views[0].width_pixels;
+		*out_h = recommended.views[0].height_pixels;
+	}
+}
+
+/*!
+ * Apply @p percent to every connected client that follows the default,
+ * returns how many of them have an app system (so will see the change).
+ */
+static uint32_t
+view_scale_apply_to_followers(struct ipc_server *s, float percent, bool set_default)
+{
+	uint32_t count = 0;
+
+	os_mutex_lock(&s->global_state.lock);
+
+	if (set_default) {
+		s->client_defaults.view_scale_percent = percent;
+	}
+
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		volatile struct ipc_client_state *ics = &s->threads[i].ics;
+
+		// Not running, or the user picked a size for this client.
+		if (ics->server_thread_index < 0 || ics->view_config_overridden) {
+			continue;
+		}
+
+		for (uint32_t k = 0; k < ARRAY_SIZE(ics->objects.xasys); k++) {
+			if (ics->objects.xasys[k] != NULL) {
+				count++;
+				break;
+			}
+		}
+
+		apply_view_scale_to_client_locked(s, ics, percent);
+	}
+
+	os_mutex_unlock(&s->global_state.lock);
+
+	return count;
+}
+
+/*!
+ * Takes a request that came in while the worker was busy, returns true if
+ * there was one. @p inout_last_request_ns is when the latest request came in.
+ */
+static bool
+view_scale_take_newer_request(struct ipc_server *s, float *inout_target, int64_t *inout_last_request_ns)
+{
+	bool newer = false;
+
+	os_thread_helper_lock(&s->view_scale_change.oth);
+	if (s->view_scale_change.pending) {
+		s->view_scale_change.pending = false;
+		*inout_target = s->view_scale_change.requested_percent;
+		*inout_last_request_ns = s->view_scale_change.requested_ns;
+		newer = true;
+	}
+	os_thread_helper_unlock(&s->view_scale_change.oth);
+
+	return newer;
+}
+
+static bool
+view_scale_should_stop(struct ipc_server *s)
+{
+	return !os_thread_helper_is_running(&s->view_scale_change.oth);
+}
+
+/*!
+ * Carry out one change of the default view scale, on the worker thread.
+ *
+ * An app that is told a new size allocates its new render targets before it
+ * frees the old ones (VRChat was measured to hold both for about a third of a
+ * second), so going straight from one large size to another needs the memory
+ * of both, and running out of GPU memory there takes the app down. Going
+ * through a low resolution in between makes it free the old ones first.
+ *
+ * That stop is a flash of a blurry picture in the headset, so it is only made
+ * when the free GPU memory is not enough to hold the new render targets next
+ * to the old ones, or when the memory can not be read.
+ *
+ * What the apps need per pixel is measured from what a change frees or takes,
+ * with or without the stop, and is what the requested scale is checked
+ * against before it is applied.
+ */
+static void
+view_scale_change_run(struct ipc_server *s, float target, int64_t last_request_ns)
+{
+	const float dip = debug_get_float_option_view_scale_dip_percent();
+	const bool guard = debug_get_bool_option_view_scale_vram_guard();
+
+	os_mutex_lock(&s->global_state.lock);
+	const float from = s->client_defaults.view_scale_percent;
+	os_mutex_unlock(&s->global_state.lock);
+
+	// Asked for what is there already: nothing to resize.
+	if (from == target) {
+		return;
+	}
+
+	uint64_t free_before = 0;
+	uint64_t free_low = 0;
+	uint64_t freed = 0;
+	bool have_memory = view_scale_get_free_gpu_memory(s, &free_before);
+	bool dipped = false;
+	int64_t dip_ns = 0;
+
+	/*
+	 * Do the new render targets fit next to the old ones? While the apps
+	 * hold both, the whole new size comes on top of what is in use now.
+	 * Without a measurement of these apps a generous guess stands in.
+	 */
+	bool side_by_side = false;
+	double side_by_side_bytes = 0.0;
+	if (have_memory && !debug_get_bool_option_view_scale_dip_always()) {
+		const double measured = s->view_scale_change.bytes_per_scale_unit;
+		const double per_unit =
+		    measured > 0.0 ? measured * IPC_VIEW_SCALE_ESTIMATE_FACTOR : IPC_VIEW_SCALE_UNMEASURED_BYTES_PER_UNIT;
+
+		side_by_side_bytes = per_unit * view_scale_unit(target);
+		side_by_side = (double)free_before >= side_by_side_bytes + (double)IPC_VIEW_SCALE_RESERVE_BYTES;
+	}
+
+	/*
+	 * To the low resolution if they don't, unless one end of the change is
+	 * that low already.
+	 */
+	if (!side_by_side && isfinite(dip) && dip >= 1.0f && from > dip && target > dip && from != target) {
+		uint32_t followers = view_scale_apply_to_followers(s, dip, false);
+
+		if (followers > 0) {
+			dipped = true;
+
+			const int64_t start_ns = os_monotonic_get_ns();
+			int64_t last_growth_ns = start_ns;
+			uint64_t free_max = free_before;
+			bool reacted = false;
+
+			while (!view_scale_should_stop(s)) {
+				os_nanosleep(IPC_VIEW_SCALE_POLL_NS);
+
+				// A slider that is still moving: stay low until it rests.
+				view_scale_take_newer_request(s, &target, &last_request_ns);
+
+				const int64_t now_ns = os_monotonic_get_ns();
+				const int64_t elapsed_ns = now_ns - start_ns;
+				const bool resting = now_ns - last_request_ns >= IPC_VIEW_SCALE_DEBOUNCE_NS;
+
+				uint64_t free_now = 0;
+				if (have_memory && view_scale_get_free_gpu_memory(s, &free_now)) {
+					if (free_now > free_max + IPC_VIEW_SCALE_GROWTH_BYTES) {
+						free_max = free_now;
+						last_growth_ns = now_ns;
+					}
+					if (free_max > free_before + IPC_VIEW_SCALE_REACTION_BYTES) {
+						reacted = true;
+					}
+
+					const bool settled = reacted && elapsed_ns >= IPC_VIEW_SCALE_DIP_MIN_NS &&
+					                     now_ns - last_growth_ns >= IPC_VIEW_SCALE_SETTLE_NS;
+					const bool no_reaction = !reacted && elapsed_ns >= IPC_VIEW_SCALE_REACTION_NS;
+					if (resting && (settled || no_reaction)) {
+						break;
+					}
+				} else if (resting && elapsed_ns >= IPC_VIEW_SCALE_DIP_BLIND_NS) {
+					break;
+				}
+
+				if (resting && elapsed_ns >= IPC_VIEW_SCALE_DIP_MAX_NS) {
+					break;
+				}
+			}
+
+			dip_ns = os_monotonic_get_ns() - start_ns;
+			free_low = free_max;
+			freed = free_max > free_before ? free_max - free_before : 0;
+
+			// What the apps use per unit of pixel count, kept for changes without a stop.
+			if (have_memory && freed >= IPC_VIEW_SCALE_MIN_MEASURE_BYTES) {
+				s->view_scale_change.bytes_per_scale_unit =
+				    (double)freed / (view_scale_unit(from) - view_scale_unit(dip));
+			}
+		}
+	}
+
+	/*
+	 * Does the requested scale fit? Only checked on the way up, and only
+	 * with a measurement to go by.
+	 */
+	float effective = target;
+	double estimate_bytes = 0.0;
+	const float base = dipped ? dip : from;
+	uint64_t free_base = dipped ? free_low : free_before;
+
+	if (guard && have_memory && target > base && s->view_scale_change.bytes_per_scale_unit > 0.0) {
+		const double per_unit = s->view_scale_change.bytes_per_scale_unit * IPC_VIEW_SCALE_ESTIMATE_FACTOR;
+		const double budget =
+		    free_base > IPC_VIEW_SCALE_RESERVE_BYTES ? (double)(free_base - IPC_VIEW_SCALE_RESERVE_BYTES) : 0.0;
+
+		estimate_bytes = per_unit * (view_scale_unit(target) - view_scale_unit(base));
+
+		if (estimate_bytes > budget) {
+			// The largest scale that fits, in whole percent.
+			double fit = 100.0 * (view_scale_unit(base) + budget / per_unit);
+			fit = floor(fit);
+
+			// What was running before the change ran, so that is the least to go back to.
+			float floor_percent = MIN(from, target);
+			effective = (float)fit;
+			if (effective < floor_percent) {
+				effective = floor_percent;
+			}
+			if (effective > target) {
+				effective = target;
+			}
+			effective = CLAMP(effective, IPC_VIEW_SCALE_MIN_PERCENT, IPC_VIEW_SCALE_MAX_PERCENT);
+		}
+	}
+
+	// For the log: what was asked for, and what is applied.
+	const double requested_estimate_bytes = estimate_bytes;
+	if (effective != target && effective > base) {
+		estimate_bytes = s->view_scale_change.bytes_per_scale_unit * IPC_VIEW_SCALE_ESTIMATE_FACTOR *
+		                 (view_scale_unit(effective) - view_scale_unit(base));
+	}
+
+	uint32_t followers = view_scale_apply_to_followers(s, effective, true);
+
+	os_thread_helper_lock(&s->view_scale_change.oth);
+	if (!s->view_scale_change.pending) {
+		s->view_scale_change.reported_percent = effective;
+	}
+	os_thread_helper_unlock(&s->view_scale_change.oth);
+
+	uint32_t w = 0, h = 0;
+	view_scale_get_view_size(s, effective, &w, &h);
+
+	if (effective != target) {
+		IPC_WARN(s,
+		         "Default view scale %.0f%% does not fit into the GPU memory: about %.1f GiB needed, %.1f GiB "
+		         "free. Using %.0f%% instead.",
+		         target, bytes_to_gib((uint64_t)requested_estimate_bytes), bytes_to_gib(free_base), effective);
+	}
+
+	if (dipped && have_memory) {
+		IPC_INFO(s,
+		         "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s). "
+		         "%.0f ms at %.4g%% freed %.1f GiB, %.1f GiB free before the change, estimate for the new "
+		         "size %.1f GiB.",
+		         from, effective, w, h, (double)w * (double)h / 1e6, followers, (double)dip_ns / 1e6, dip,
+		         bytes_to_gib(freed), bytes_to_gib(free_before), bytes_to_gib((uint64_t)estimate_bytes));
+	} else if (side_by_side) {
+		IPC_INFO(s,
+		         "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s). No stop at "
+		         "a low resolution: %.1f GiB free, at most %.1f GiB needed while the apps hold both sizes.",
+		         from, effective, w, h, (double)w * (double)h / 1e6, followers, bytes_to_gib(free_before),
+		         bytes_to_gib((uint64_t)side_by_side_bytes));
+	} else {
+		IPC_INFO(s, "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s).", from,
+		         effective, w, h, (double)w * (double)h / 1e6, followers);
+	}
+
+	// What it came to, for the log. Cut short by the next request.
+	if (followers == 0 || !have_memory) {
+		return;
+	}
+
+	const int64_t applied_ns = os_monotonic_get_ns();
+	while (os_monotonic_get_ns() - applied_ns < IPC_VIEW_SCALE_REPORT_NS) {
+		os_nanosleep(IPC_VIEW_SCALE_POLL_NS);
+
+		bool pending = false;
+		os_thread_helper_lock(&s->view_scale_change.oth);
+		pending = s->view_scale_change.pending || !os_thread_helper_is_running_locked(&s->view_scale_change.oth);
+		os_thread_helper_unlock(&s->view_scale_change.oth);
+		if (pending) {
+			return;
+		}
+	}
+
+	uint64_t free_after = 0;
+	if (view_scale_get_free_gpu_memory(s, &free_after)) {
+		// Without the stop this is the measure of what the apps use per unit of pixel count.
+		const double units = view_scale_unit(effective) - view_scale_unit(from);
+		const bool took = units > 0.0 && free_after < free_before;
+		const bool gave = units < 0.0 && free_after > free_before;
+		const uint64_t bytes = took ? free_before - free_after : (gave ? free_after - free_before : 0);
+		if (!dipped && fabs(units) >= IPC_VIEW_SCALE_MIN_MEASURE_UNITS && bytes >= IPC_VIEW_SCALE_MIN_MEASURE_BYTES) {
+			s->view_scale_change.bytes_per_scale_unit = (double)bytes / fabs(units);
+		}
+
+		const bool less = free_base >= free_after;
+		IPC_INFO(s, "Default view scale %.0f%%: %.1f GiB of GPU memory free now, %.1f GiB %s than %s.",
+		         effective, bytes_to_gib(free_after),
+		         bytes_to_gib(less ? free_base - free_after : free_after - free_base), less ? "less" : "more",
+		         dipped ? "at the low resolution" : "before the change");
+	}
+}
+
+static void *
+view_scale_change_thread(void *ptr)
+{
+	struct ipc_server *s = (struct ipc_server *)ptr;
+	struct os_thread_helper *oth = &s->view_scale_change.oth;
+
+	os_thread_name_self("View Scale");
+
+	os_thread_helper_lock(oth);
+
+	while (os_thread_helper_is_running_locked(oth)) {
+		if (!s->view_scale_change.pending) {
+			os_thread_helper_wait_locked(oth);
+			continue;
+		}
+
+		// Wait for the requests to stop coming.
+		const int64_t now_ns = os_monotonic_get_ns();
+		if (now_ns - s->view_scale_change.requested_ns < IPC_VIEW_SCALE_DEBOUNCE_NS) {
+			os_thread_helper_unlock(oth);
+			os_nanosleep(IPC_VIEW_SCALE_POLL_NS);
+			os_thread_helper_lock(oth);
+			continue;
+		}
+
+		const float target = s->view_scale_change.requested_percent;
+		const int64_t requested_ns = s->view_scale_change.requested_ns;
+		s->view_scale_change.pending = false;
+
+		os_thread_helper_unlock(oth);
+		view_scale_change_run(s, target, requested_ns);
+		os_thread_helper_lock(oth);
+	}
+
+	os_thread_helper_unlock(oth);
+
+	return NULL;
+}
+
+xrt_result_t
+ipc_server_get_default_view_scale(struct ipc_server *s, float *out_percent)
+{
+	os_thread_helper_lock(&s->view_scale_change.oth);
+	*out_percent = s->view_scale_change.reported_percent;
+	os_thread_helper_unlock(&s->view_scale_change.oth);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_default_view_scale(struct ipc_server *s, float percent)
+{
+	if (!isfinite(percent) || percent < IPC_VIEW_SCALE_MIN_PERCENT || percent > IPC_VIEW_SCALE_MAX_PERCENT) {
+		IPC_WARN(s, "View scale %.1f%% out of range [%.0f, %.0f]", percent, IPC_VIEW_SCALE_MIN_PERCENT,
+		         IPC_VIEW_SCALE_MAX_PERCENT);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	os_thread_helper_lock(&s->view_scale_change.oth);
+
+	const bool started = s->view_scale_change.started;
+	s->view_scale_change.reported_percent = percent;
+	if (started) {
+		s->view_scale_change.requested_percent = percent;
+		s->view_scale_change.requested_ns = os_monotonic_get_ns();
+		s->view_scale_change.pending = true;
+		os_thread_helper_signal_locked(&s->view_scale_change.oth);
+	}
+
+	os_thread_helper_unlock(&s->view_scale_change.oth);
+
+	IPC_DEBUG(s, "Default view scale %.1f%% requested", percent);
+
+	// No worker: at once, as it comes.
+	if (!started) {
+		view_scale_apply_to_followers(s, percent, true);
+		IPC_INFO(s, "Default view scale set to %.1f%%", percent);
+	}
+
+	return XRT_SUCCESS;
+}
+
+void
+ipc_server_apply_default_view_scale_to_new_app_system(volatile struct ipc_client_state *ics,
+                                                      struct xrt_app_system *xasys)
+{
+	struct ipc_server *s = ics->server;
+
+	os_mutex_lock(&s->global_state.lock);
+
+	float percent = s->client_defaults.view_scale_percent;
+
+	/*
+	 * Nothing to do at 100%, the client uses the system recommendation.
+	 * Otherwise seed the recommendation, this happens before the client
+	 * creating the app system has read any view configuration, so even
+	 * apps that only read the size once at startup get it.
+	 */
+	if (!ics->view_config_overridden && percent != 100.0f) {
+		apply_view_scale_to_app_system_locked(s, xasys, percent);
+
+		/*
+		 * Drop the changed events queued by the above, nothing has been
+		 * read yet so there is nothing changed to tell the app about. The
+		 * app system was just created and isn't visible to the client yet,
+		 * so these are the only events in the queue.
+		 */
+		struct xrt_app_system_event xasyse;
+		do {
+			xasyse.type = XRT_APP_SYSTEM_EVENT_NONE;
+			if (xrt_app_system_poll_events(xasys, &xasyse) != XRT_SUCCESS) {
+				break;
+			}
+		} while (xasyse.type != XRT_APP_SYSTEM_EVENT_NONE);
+	}
+
+	os_mutex_unlock(&s->global_state.lock);
+}
+
+xrt_result_t
+ipc_server_get_default_frame_divisor(struct ipc_server *s, uint32_t *out_divisor)
+{
+	os_mutex_lock(&s->global_state.lock);
+	*out_divisor = s->client_defaults.frame_divisor;
+	os_mutex_unlock(&s->global_state.lock);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_default_frame_divisor(struct ipc_server *s, uint32_t divisor)
+{
+	if (divisor < 1 || divisor > U_PACING_APP_MAX_FRAME_DIVISOR) {
+		IPC_WARN(s, "Frame divisor %u out of range [1, %u]", divisor, U_PACING_APP_MAX_FRAME_DIVISOR);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	os_mutex_lock(&s->global_state.lock);
+
+	s->client_defaults.frame_divisor = divisor;
+
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		volatile struct ipc_client_state *ics = &s->threads[i].ics;
+
+		// Not running, or the user picked a divisor for this client.
+		if (ics->server_thread_index < 0 || ics->frame_divisor_override != 0) {
+			continue;
+		}
+
+		apply_frame_divisor_to_client_locked(s, ics);
+	}
+
+	os_mutex_unlock(&s->global_state.lock);
+
+	IPC_INFO(s, "Default frame divisor set to %u", divisor);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_client_frame_divisor(struct ipc_server *s, uint32_t client_id, uint32_t divisor)
+{
+	if (divisor > U_PACING_APP_MAX_FRAME_DIVISOR) {
+		IPC_WARN(s, "Frame divisor %u out of range [0, %u]", divisor, U_PACING_APP_MAX_FRAME_DIVISOR);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	os_mutex_lock(&s->global_state.lock);
+
+	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+	if (ics == NULL) {
+		os_mutex_unlock(&s->global_state.lock);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	// Zero clears the override.
+	ics->frame_divisor_override = divisor;
+	apply_frame_divisor_to_client_locked(s, ics);
+
+	os_mutex_unlock(&s->global_state.lock);
+
+	return XRT_SUCCESS;
+}
+
+void
+ipc_server_apply_frame_divisor_to_new_compositor(volatile struct ipc_client_state *ics)
+{
+	struct ipc_server *s = ics->server;
+
+	os_mutex_lock(&s->global_state.lock);
+	apply_frame_divisor_to_client_locked(s, ics);
+	os_mutex_unlock(&s->global_state.lock);
 }
 
 void
