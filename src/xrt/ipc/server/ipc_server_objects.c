@@ -608,13 +608,19 @@ ipc_server_objects_get_xasys_id_or_add(volatile struct ipc_client_state *ics,
 	assert(out_id != NULL);
 	assert(xasys != NULL);
 
+	// Other client threads look at app systems while holding the global lock (see monado-ctl).
+	os_mutex_lock(&ics->server->global_state.lock);
+
 	for (uint32_t index = 0; index < IPC_MAX_CLIENT_APP_SYSTEMS; index++) {
 		if (ics->objects.xasys[index] == NULL) {
 			ics->objects.xasys[index] = xasys;
 			*out_id = index;
+			os_mutex_unlock(&ics->server->global_state.lock);
 			return XRT_SUCCESS;
 		}
 	}
+
+	os_mutex_unlock(&ics->server->global_state.lock);
 
 	IPC_ERROR(ics->server, "Failed to find available slot for app system");
 	return XRT_ERROR_IPC_FAILURE;
@@ -628,12 +634,18 @@ ipc_server_objects_destroy_xasys(volatile struct ipc_client_state *ics, uint32_t
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
-	if (ics->objects.xasys[id] == NULL) {
+	// Other client threads look at app systems while holding the global lock (see monado-ctl).
+	os_mutex_lock(&ics->server->global_state.lock);
+	struct xrt_app_system *xasys = ics->objects.xasys[id];
+	ics->objects.xasys[id] = NULL;
+	os_mutex_unlock(&ics->server->global_state.lock);
+
+	if (xasys == NULL) {
 		IPC_ERROR(ics->server, "Client tried to destroy non-existent app system!");
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
-	xrt_app_system_destroy((struct xrt_app_system **)&ics->objects.xasys[id]);
+	xrt_app_system_destroy(&xasys);
 
 	return XRT_SUCCESS;
 }

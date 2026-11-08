@@ -177,7 +177,13 @@ common_shutdown(volatile struct ipc_client_state *ics)
 
 	// Destroy app systems owned by this client.
 	for (uint32_t i = 0; i < IPC_MAX_CLIENT_APP_SYSTEMS; i++) {
-		xrt_app_system_destroy((struct xrt_app_system **)&ics->objects.xasys[i]);
+		// Other client threads look at app systems while holding the global lock.
+		os_mutex_lock(&ics->server->global_state.lock);
+		struct xrt_app_system *xasys = ics->objects.xasys[i];
+		ics->objects.xasys[i] = NULL;
+		os_mutex_unlock(&ics->server->global_state.lock);
+
+		xrt_app_system_destroy(&xasys);
 	}
 
 	// Destroy app instances owned by this client.
@@ -483,10 +489,17 @@ ipc_server_client_destroy_session_and_compositor(volatile struct ipc_client_stat
 		IPC_TRACE(ics->server, "Destroyed future %d.", j);
 	}
 
+	/*
+	 * Other client threads use the compositor while holding the global
+	 * lock (for instance to set the frame divisor), so take it off the
+	 * client state before destroying it.
+	 */
+	struct xrt_compositor *xc = ics->xc;
+	ics->xc = NULL;
+
 	os_mutex_unlock(&ics->server->global_state.lock);
 
-	// Cast away volatile.
-	xrt_comp_destroy((struct xrt_compositor **)&ics->xc);
+	xrt_comp_destroy(&xc);
 
 	// Cast away volatile.
 	xrt_session_destroy((struct xrt_session **)&ics->xs);
