@@ -1315,6 +1315,51 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 	target_fini_semaphores(cts);
 
 	u_pc_destroy(&cts->upc);
+
+	free(cts->direct_modes.modes);
+	cts->direct_modes.modes = NULL;
+	cts->direct_modes.mode_count = 0;
+	cts->direct_modes.current_mode_index = -1;
+}
+
+void
+comp_target_swapchain_destroy_images_and_surface(struct comp_target_swapchain *cts)
+{
+	struct vk_bundle *vk = get_vk(cts);
+
+	destroy_image_views(cts);
+	cts->base.image_count = 0;
+
+	if (cts->swapchain.handle != VK_NULL_HANDLE) {
+		vk->vkDestroySwapchainKHR( //
+		    vk->device,            // device
+		    cts->swapchain.handle, // swapchain
+		    NULL);                 //
+		cts->swapchain.handle = VK_NULL_HANDLE;
+	}
+
+	if (cts->surface.handle != VK_NULL_HANDLE) {
+		vk->vkDestroySurfaceKHR( //
+		    vk->instance,        // instance
+		    cts->surface.handle, // surface
+		    NULL);               //
+		cts->surface.handle = VK_NULL_HANDLE;
+	}
+
+#ifdef VK_KHR_shared_presentable_image
+	cts->shared_present_acquired = false;
+#endif
+	cts->direct_modes.current_mode_index = -1;
+}
+
+void
+comp_target_swapchain_recreate_pacer(struct comp_target_swapchain *cts)
+{
+	u_pc_destroy(&cts->upc);
+
+	bool use_display_timing_if_available =
+	    debug_get_bool_option_use_display_timing() && cts->timing_usage == COMP_TARGET_USE_DISPLAY_IF_AVAILABLE;
+	ensure_pacer(cts, use_display_timing_if_available);
 }
 
 static VkResult
@@ -1356,6 +1401,8 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
 	cts->base.update_timings = comp_target_swapchain_update_timings;
 	cts->base.info_gpu = comp_target_swapchain_info_gpu;
 	cts->base.queue_supports_present = comp_target_swapchain_queue_supports_present;
+
+	cts->direct_modes.current_mode_index = -1;
 
 	os_thread_helper_init(&cts->vblank.event_thread);
 }

@@ -450,6 +450,58 @@ compositor_get_gpu_memory_info(struct xrt_compositor *xc, struct xrt_gpu_memory_
 #endif
 }
 
+/*!
+ * Recompute the recommended per-view render sizes from the current target
+ * size: when the display mode is narrower than the panel (e.g. a 3840 wide
+ * link mode on a 5088 wide panel that the headset upscales) there is no point
+ * in apps rendering for the full panel, so the recommended size is scaled by
+ * target width / screen width. The maximum sizes are left alone.
+ *
+ * Only applies to direct mode targets (ones that can switch refresh rate),
+ * windowed targets have arbitrary sizes.
+ */
+static void
+compositor_update_view_configs_for_target(struct comp_compositor *c)
+{
+	struct xrt_device *xdev = c->xdev;
+
+	if (c->target == NULL || c->target->request_refresh_rate == NULL || c->target->width == 0) {
+		return;
+	}
+
+	uint32_t screen_w = xdev->hmd->screens[0].w_pixels;
+	if (screen_w == 0) {
+		return;
+	}
+
+	double mode_scale = (double)c->target->width / (double)screen_w;
+	if (mode_scale > 1.0) {
+		// A mode larger than the panel, apps don't need more than the panel.
+		mode_scale = 1.0;
+	}
+
+	double scale = c->settings.viewport_scale;
+	if (scale > 2.0) {
+		scale = 2.0;
+	}
+	scale *= mode_scale;
+
+	os_mutex_lock(&c->view_config_lock);
+	for (uint32_t i = 0; i < c->view_configs[0].view_count; i++) {
+		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
+		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
+
+		c->view_configs[0].views[i].recommended.width_pixels = MAX(w, 1u);
+		c->view_configs[0].views[i].recommended.height_pixels = MAX(h, 1u);
+	}
+	uint32_t w0 = c->view_configs[0].views[0].recommended.width_pixels;
+	uint32_t h0 = c->view_configs[0].views[0].recommended.height_pixels;
+	os_mutex_unlock(&c->view_config_lock);
+
+	COMP_INFO(c, "Recommended view size now %ux%u (target %ux%u, screen width %u, mode scale %.3f)", w0, h0,
+	          c->target->width, c->target->height, screen_w, mode_scale);
+}
+
 static xrt_result_t
 compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display_refresh_rate_hz)
 {
@@ -479,17 +531,68 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
 	}
 	dlclose(android_handle);
 #else
+	/*
+	 * Must be called from the render thread between two frames (the
+	 * multi-client module does this), we tear down and recreate the target
+	 * swapchain, surface and the renderer's per-image resources here.
+	 */
 	struct comp_compositor *c = comp_compositor(xc);
-	if (c->target && c->target->request_refresh_rate) {
-		xrt_result_t result = comp_target_request_refresh_rate(c->target, display_refresh_rate_hz);
-		// Assume refresh rate change is immediate
-		if (result == XRT_SUCCESS) {
-			c->frame_interval_ns = U_TIME_1S_IN_NS / display_refresh_rate_hz;
-		}
-		return result;
+
+	if (c->target == NULL || c->r == NULL) {
+		COMP_ERROR(c, "Refresh rate switch requested without a target/renderer");
+		return XRT_ERROR_COMPOSITOR_NOT_SUPPORTED;
 	}
+
+	if (c->target->request_refresh_rate == NULL || c->target->get_current_refresh_rate == NULL) {
+		COMP_WARN(c, "Target '%s' does not support switching refresh rate", c->target->name);
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	float current_hz = 0.f;
+	comp_target_get_current_refresh_rate(c->target, &current_hz);
+
+	COMP_INFO(c, "Refresh rate switch requested: %.3f Hz -> %.3f Hz", current_hz, display_refresh_rate_hz);
+
+	if (fabsf(current_hz - display_refresh_rate_hz) < 0.01f) {
+		COMP_INFO(c, "Already at %.3f Hz, nothing to do", current_hz);
+		return XRT_SUCCESS;
+	}
+
+	int64_t start_ns = os_monotonic_get_ns();
+
+	// Stop the renderer from referencing the target images, waits for the GPU.
+	comp_renderer_drain_for_target_recreate(c->r);
+
+	// Destroys the swapchain and surface, creates a new surface (or reverts).
+	xrt_result_t xret = comp_target_request_refresh_rate(c->target, display_refresh_rate_hz);
+
+	// Whatever happened, try to get images on whatever surface we have now.
+	bool ready = comp_renderer_recreate_target_images(c->r);
+
+	if (ready) {
+		compositor_update_view_configs_for_target(c);
+	}
+
+	float new_hz = 0.f;
+	comp_target_get_current_refresh_rate(c->target, &new_hz);
+
+	if (xret == XRT_SUCCESS && ready) {
+		COMP_INFO(c, "Refresh rate switch to %.3f Hz done in %.2f ms, frame interval now %" PRId64 " ns",
+		          new_hz, time_ns_to_ms_f(os_monotonic_get_ns() - start_ns), c->frame_interval_ns);
+		return XRT_SUCCESS;
+	}
+
+	if (xret == XRT_SUCCESS) {
+		// Surface fine but no swapchain/images, we will keep trying every frame.
+		COMP_ERROR(c, "Refresh rate switched to %.3f Hz but recreating target images failed", new_hz);
+		return XRT_ERROR_VULKAN;
+	}
+
+	COMP_ERROR(c, "Refresh rate switch to %.3f Hz failed, now at %.3f Hz (target %s)", display_refresh_rate_hz,
+	           new_hz, ready ? "ready" : "NOT ready");
+
+	return xret;
 #endif
-	return XRT_SUCCESS;
 }
 
 static void
@@ -544,6 +647,8 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Can do this now.
 	u_frame_times_widget_teardown(&c->compositor_frame_times);
+
+	os_mutex_destroy(&c->view_config_lock);
 
 	comp_base_fini(&c->base);
 
@@ -1160,15 +1265,20 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
                            struct xrt_view_config *out_view_config)
 {
 	struct comp_compositor *c = container_of(xcn, struct comp_compositor, base.base);
+	xrt_result_t xret = XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 
+	// Called from client threads, the render thread updates on mode switch.
+	os_mutex_lock(&c->view_config_lock);
 	for (uint32_t i = 0; i < c->view_config_count; i++) {
 		if (c->view_configs[i].view_type == view_type) {
 			*out_view_config = c->view_configs[i];
-			return XRT_SUCCESS;
+			xret = XRT_SUCCESS;
+			break;
 		}
 	}
+	os_mutex_unlock(&c->view_config_lock);
 
-	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
+	return xret;
 }
 
 xrt_result_t
@@ -1220,6 +1330,8 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 
 	// Do this as early as possible.
 	comp_base_init(&c->base);
+
+	os_mutex_init(&c->view_config_lock);
 
 	// Init the settings to default.
 	comp_settings_init(&c->settings, xdev);
@@ -1353,6 +1465,9 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	c->view_configs[0].view_count = view_count;
 	sys_info->view_types[0] = c->view_configs[0].view_type;
 	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
+
+	// Direct mode may have started in a mode smaller than the panel.
+	compositor_update_view_configs_for_target(c);
 
 	if (c->settings.use_compute && // Only compute for now.
 	    view_type == XRT_VIEW_TYPE_STEREO) {

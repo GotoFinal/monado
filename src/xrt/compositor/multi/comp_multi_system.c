@@ -524,6 +524,155 @@ update_session_state_locked(struct multi_system_compositor *msc)
 	}
 }
 
+/*
+ *
+ * Display refresh rate switching, render thread side.
+ *
+ */
+
+//! How long a client thread waits for the render thread to service a request.
+#define REFRESH_REQUEST_TIMEOUT_NS (3 * (int64_t)U_TIME_1S_IN_NS)
+
+//! Granularity of the (lock free) wait in the client thread.
+#define REFRESH_REQUEST_POLL_NS ((int64_t)U_TIME_1MS_IN_NS)
+
+static bool
+refresh_rate_supported(struct multi_system_compositor *msc, float hz)
+{
+	const struct xrt_system_compositor_info *info = &msc->base.info;
+
+	for (uint32_t i = 0; i < info->refresh_rate_count; i++) {
+		// Same tolerance as the OpenXR layer: two decimals.
+		if ((int)(info->refresh_rates_hz[i] * 100.0f) == (int)(hz * 100.0f)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void
+notify_display_refresh_changed_all(struct multi_system_compositor *msc, float from_hz, float to_hz)
+{
+	os_mutex_lock(&msc->list_and_timing_lock);
+
+	for (size_t i = 0; i < ARRAY_SIZE(msc->clients); i++) {
+		struct multi_compositor *mc = msc->clients[i];
+		if (mc == NULL) {
+			continue;
+		}
+
+		union xrt_session_event xse = XRT_STRUCT_INIT;
+		xse.type = XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE;
+		xse.display.from_display_refresh_rate_hz = from_hz;
+		xse.display.to_display_refresh_rate_hz = to_hz;
+
+		xrt_result_t xret = multi_compositor_push_event(mc, &xse);
+		if (xret != XRT_SUCCESS) {
+			U_LOG_W("Failed to push refresh rate change event to client %u", (uint32_t)i);
+		}
+	}
+
+	os_mutex_unlock(&msc->list_and_timing_lock);
+}
+
+/*!
+ * Called by the render thread between frames (msc->oth must not be held):
+ * performs a posted refresh rate request on the native compositor and wakes
+ * the requester. Returns true if a request was serviced.
+ */
+static bool
+service_refresh_request(struct multi_system_compositor *msc)
+{
+	struct xrt_compositor *xc = &msc->xcn->base;
+
+	os_mutex_lock(&msc->refresh.lock);
+	if (!msc->refresh.pending) {
+		os_mutex_unlock(&msc->refresh.lock);
+		return false;
+	}
+	float requested_hz = msc->refresh.requested_hz;
+	float from_hz = msc->refresh.current_hz;
+	msc->refresh.pending = false;
+	msc->refresh.in_flight = true;
+	os_mutex_unlock(&msc->refresh.lock);
+
+	U_LOG_I("Servicing display refresh rate request: %.3f Hz -> %.3f Hz (state %u, %u active session(s))",
+	        from_hz, requested_hz, msc->sessions.state, (uint32_t)msc->sessions.active_count);
+
+	int64_t start_ns = os_monotonic_get_ns();
+
+	// The actual switch, may take a while (swapchain and surface recreate).
+	xrt_result_t xret = XRT_ERROR_NOT_IMPLEMENTED;
+	if (xc->request_display_refresh_rate != NULL) {
+		xret = xrt_comp_request_display_refresh_rate(xc, requested_hz);
+	}
+
+	float to_hz = from_hz;
+	if (xc->get_display_refresh_rate != NULL) {
+		xrt_comp_get_display_refresh_rate(xc, &to_hz);
+	}
+
+	os_mutex_lock(&msc->refresh.lock);
+	msc->refresh.current_hz = to_hz;
+	msc->refresh.result = xret;
+	msc->refresh.in_flight = false;
+	msc->refresh.serial++;
+	os_mutex_unlock(&msc->refresh.lock);
+
+	if (xret == XRT_SUCCESS) {
+		U_LOG_I("Display refresh rate request done in %.2f ms, now %.3f Hz",
+		        time_ns_to_ms_f(os_monotonic_get_ns() - start_ns), to_hz);
+	} else {
+		U_LOG_E("Display refresh rate request for %.3f Hz failed (%d) after %.2f ms, now %.3f Hz", requested_hz,
+		        xret, time_ns_to_ms_f(os_monotonic_get_ns() - start_ns), to_hz);
+	}
+
+	// Even a failed/reverted switch recreated the swapchain, only tell apps if the rate changed.
+	if (fabsf(to_hz - from_hz) >= 0.01f) {
+		notify_display_refresh_changed_all(msc, from_hz, to_hz);
+	}
+
+	return true;
+}
+
+/*!
+ * Turns a rate typed into the debug GUI into a posted request, render thread.
+ */
+static void
+check_debug_refresh_request(struct multi_system_compositor *msc)
+{
+	float hz = msc->refresh.debug_request_hz;
+	if (hz <= 0.f) {
+		return;
+	}
+	msc->refresh.debug_request_hz = 0.f;
+
+	os_mutex_lock(&msc->refresh.lock);
+	bool busy = msc->refresh.pending || msc->refresh.in_flight;
+	if (!busy) {
+		msc->refresh.pending = true;
+		msc->refresh.requested_hz = hz;
+	}
+	os_mutex_unlock(&msc->refresh.lock);
+
+	if (busy) {
+		U_LOG_W("Debug refresh rate request for %.2f Hz ignored, a request is already pending", hz);
+		return;
+	}
+
+	U_LOG_I("Debug GUI requested %.2f Hz", hz);
+}
+
+static inline bool
+refresh_request_pending(struct multi_system_compositor *msc)
+{
+	os_mutex_lock(&msc->refresh.lock);
+	bool pending = msc->refresh.pending;
+	os_mutex_unlock(&msc->refresh.lock);
+	return pending;
+}
+
 static int
 multi_main_loop(struct multi_system_compositor *msc)
 {
@@ -548,6 +697,19 @@ multi_main_loop(struct multi_system_compositor *msc)
 		update_session_state_locked(msc);
 
 		if (msc->sessions.state == MULTI_SYSTEM_STATE_STOPPED) {
+			/*
+			 * No session: refresh rate requests still need to be
+			 * serviced (monado-ctl before an app starts), do it
+			 * without holding the thread lock, the requester
+			 * signals oth to wake us up.
+			 */
+			if (refresh_request_pending(msc)) {
+				os_thread_helper_unlock(&msc->oth);
+				service_refresh_request(msc);
+				os_thread_helper_lock(&msc->oth);
+				continue;
+			}
+
 			// Sleep and wait to be signaled.
 			os_thread_helper_wait_locked(&msc->oth);
 
@@ -593,6 +755,14 @@ multi_main_loop(struct multi_system_compositor *msc)
 		os_mutex_unlock(&msc->list_and_timing_lock);
 
 		xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+
+		/*
+		 * Between frames: no frame is waited or being rendered on the
+		 * native compositor, so this is the safe point to recreate the
+		 * target for a refresh rate change.
+		 */
+		check_debug_refresh_request(msc);
+		service_refresh_request(msc);
 
 		// Re-lock the thread for check in while statement.
 		os_thread_helper_lock(&msc->oth);
@@ -819,6 +989,22 @@ system_compositor_get_view_config(struct xrt_system_compositor *xsc,
 	return msc->get_view_config_callback(msc->xcn, view_type, out_view_config);
 }
 
+static xrt_result_t
+system_compositor_get_display_refresh_rate(struct xrt_system_compositor *xsc, float *out_display_refresh_rate_hz)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return multi_system_compositor_get_display_refresh_rate(msc, out_display_refresh_rate_hz);
+}
+
+static xrt_result_t
+system_compositor_request_display_refresh_rate(struct xrt_system_compositor *xsc, float display_refresh_rate_hz)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return multi_system_compositor_request_display_refresh_rate(msc, display_refresh_rate_hz);
+}
+
 // Only asks the driver, safe from any thread like the colour gain above.
 static xrt_result_t
 system_compositor_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info)
@@ -843,6 +1029,8 @@ system_compositor_node_destroy(struct xrt_system_node *node)
 {
 	struct multi_system_compositor *msc = container_of(node, struct multi_system_compositor, node);
 
+	u_var_remove_root(msc);
+
 	// Destroy the render thread helper (already stopped in break_apart).
 	os_thread_helper_destroy(&msc->oth);
 
@@ -851,6 +1039,7 @@ system_compositor_node_destroy(struct xrt_system_node *node)
 	xrt_comp_native_destroy(&msc->xcn);
 
 	os_mutex_destroy(&msc->list_and_timing_lock);
+	os_mutex_destroy(&msc->refresh.lock);
 
 	free(msc);
 }
@@ -882,6 +1071,83 @@ multi_system_compositor_update_session_status(struct multi_system_compositor *ms
 }
 
 xrt_result_t
+multi_system_compositor_get_display_refresh_rate(struct multi_system_compositor *msc,
+                                                 float *out_display_refresh_rate_hz)
+{
+	os_mutex_lock(&msc->refresh.lock);
+	*out_display_refresh_rate_hz = msc->refresh.current_hz;
+	os_mutex_unlock(&msc->refresh.lock);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+multi_system_compositor_request_display_refresh_rate(struct multi_system_compositor *msc,
+                                                     float display_refresh_rate_hz)
+{
+	if (!refresh_rate_supported(msc, display_refresh_rate_hz)) {
+		U_LOG_E("Requested display refresh rate %.2f Hz is not one of the %u supported rate(s)",
+		        display_refresh_rate_hz, msc->base.info.refresh_rate_count);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	int64_t deadline_ns = os_monotonic_get_ns() + REFRESH_REQUEST_TIMEOUT_NS;
+
+
+	/*
+	 * Post: one request at a time, wait for any other to finish first.
+	 */
+
+	os_mutex_lock(&msc->refresh.lock);
+	while (msc->refresh.pending || msc->refresh.in_flight) {
+		os_mutex_unlock(&msc->refresh.lock);
+		if (os_monotonic_get_ns() > deadline_ns) {
+			U_LOG_E("Timed out waiting for a previous display refresh rate request");
+			return XRT_TIMEOUT;
+		}
+		os_nanosleep(REFRESH_REQUEST_POLL_NS);
+		os_mutex_lock(&msc->refresh.lock);
+	}
+
+	uint64_t want_serial = msc->refresh.serial + 1;
+	msc->refresh.pending = true;
+	msc->refresh.requested_hz = display_refresh_rate_hz;
+	os_mutex_unlock(&msc->refresh.lock);
+
+	U_LOG_I("Posted display refresh rate request for %.3f Hz", display_refresh_rate_hz);
+
+	// Wake the render thread if it is sleeping because no session is running.
+	os_thread_helper_lock(&msc->oth);
+	os_thread_helper_signal_locked(&msc->oth);
+	os_thread_helper_unlock(&msc->oth);
+
+
+	/*
+	 * Wait for the render thread to service it.
+	 */
+
+	while (true) {
+		os_mutex_lock(&msc->refresh.lock);
+		bool done = msc->refresh.serial >= want_serial;
+		xrt_result_t xret = msc->refresh.result;
+		os_mutex_unlock(&msc->refresh.lock);
+
+		if (done) {
+			return xret;
+		}
+
+		if (os_monotonic_get_ns() > deadline_ns) {
+			U_LOG_E("Timed out waiting for the display refresh rate request for %.3f Hz to be serviced, "
+			        "it may still happen later",
+			        display_refresh_rate_hz);
+			return XRT_TIMEOUT;
+		}
+
+		os_nanosleep(REFRESH_REQUEST_POLL_NS);
+	}
+}
+
+xrt_result_t
 comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
                                     struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
@@ -903,6 +1169,8 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->xmcc.notify_lost = system_compositor_notify_lost;
 	msc->xmcc.notify_display_refresh_changed = system_compositor_notify_display_refresh_changed;
 	msc->xmcc.session_get_running_state = system_compositor_session_get_running_state;
+	msc->base.get_display_refresh_rate = system_compositor_get_display_refresh_rate;
+	msc->base.request_display_refresh_rate = system_compositor_request_display_refresh_rate;
 	msc->base.get_gpu_memory_info = system_compositor_get_gpu_memory_info;
 	msc->xmcc.set_frame_divisor = system_compositor_set_frame_divisor;
 	msc->base.xmcc = &msc->xmcc;
@@ -914,6 +1182,18 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->get_view_config_callback = get_view_config_callback;
 
 	os_mutex_init(&msc->list_and_timing_lock);
+	os_mutex_init(&msc->refresh.lock);
+
+	// Render thread not started yet, safe to ask the native compositor directly.
+	if (xcn->base.get_display_refresh_rate != NULL) {
+		xrt_comp_get_display_refresh_rate(&xcn->base, &msc->refresh.current_hz);
+	}
+	U_LOG_I("Display refresh rate at start: %.3f Hz (%u supported)", msc->refresh.current_hz,
+	        xsci->refresh_rate_count);
+
+	u_var_add_root(msc, "Multi Client Module", true);
+	u_var_add_ro_f32(msc, &msc->refresh.current_hz, "Display refresh rate (Hz)");
+	u_var_add_f32(msc, &msc->refresh.debug_request_hz, "Debug: request refresh rate (Hz, 0 = none)");
 
 	//! @todo Make the clients not go from IDLE to READY before we have completed a first frame.
 	// Make sure there is at least some sort of valid frame data here.

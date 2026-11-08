@@ -95,6 +95,25 @@ struct comp_target_swapchain
 	//! The current display used for direct mode, VK_NULL_HANDLE else.
 	VkDisplayKHR display;
 
+	/*!
+	 * Display modes of @ref display, cached by the direct mode code
+	 * (@ref comp_window_direct_create_surface) so that the compositor can
+	 * switch between them at runtime. Empty for non-direct targets.
+	 *
+	 * The array is only written during the first surface creation and
+	 * freed in @ref comp_target_swapchain_cleanup, so it can be read from
+	 * any thread after init. @p current_mode_index is only written by the
+	 * main compositor (render) thread.
+	 */
+	struct
+	{
+		VkDisplayModePropertiesKHR *modes;
+		uint32_t mode_count;
+
+		//! Index into @p modes of the mode the surface was created with, -1 if none.
+		int32_t current_mode_index;
+	} direct_modes;
+
 	struct
 	{
 		//! Must only be accessed from main compositor thread.
@@ -187,6 +206,36 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
  */
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
+
+/*!
+ * Destroy the image views, the @p VkSwapchainKHR and the @p VkSurfaceKHR but
+ * keep everything else (display, vblank thread, semaphores, pacer) so that a
+ * new surface can be created on the same display, e.g. for a display mode
+ * switch. The caller must make sure the GPU is idle and that no renderer
+ * resources still reference the target images.
+ *
+ * Must only be called from the main compositor (render) thread.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_destroy_images_and_surface(struct comp_target_swapchain *cts);
+
+/*!
+ * Destroy the current compositor pacer (if any) and create a new one from the
+ * compositor's current @p frame_interval_ns, used after a display mode switch
+ * so the pacer picks up the new period and starts from a clean state.
+ *
+ * Must only be called from the main compositor (render) thread.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_recreate_pacer(struct comp_target_swapchain *cts);
 
 
 #ifdef __cplusplus

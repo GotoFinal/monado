@@ -1151,3 +1151,78 @@ mnd_root_set_client_frame_divisor(mnd_root_t *root, uint32_t client_id, uint32_t
 	default: PE("Failed to set frame divisor for client id: %u.\n", client_id); return MND_ERROR_OPERATION_FAILED;
 	}
 }
+
+mnd_result_t
+mnd_root_get_display_refresh_rates(mnd_root_t *root, uint32_t *out_count, float *out_rates_hz)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_count);
+
+	struct ipc_display_refresh_rates rates = {0};
+	xrt_result_t xret = ipc_call_system_get_display_refresh_rates(&root->ipc_c, &rates);
+	if (xret != XRT_SUCCESS) {
+		PE("Failed to get display refresh rates (%d).\n", xret);
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	uint32_t count = rates.count;
+	if (count > MND_MAX_DISPLAY_REFRESH_RATES) {
+		count = MND_MAX_DISPLAY_REFRESH_RATES;
+	}
+
+	if (out_rates_hz != NULL) {
+		for (uint32_t i = 0; i < count; i++) {
+			out_rates_hz[i] = rates.rates_hz[i];
+		}
+	}
+
+	*out_count = count;
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_get_display_refresh_rate(mnd_root_t *root, float *out_hz)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_hz);
+
+	struct ipc_display_refresh_rates rates = {0};
+	xrt_result_t xret = ipc_call_system_get_display_refresh_rates(&root->ipc_c, &rates);
+	if (xret != XRT_SUCCESS) {
+		PE("Failed to get display refresh rate (%d).\n", xret);
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_hz = rates.current_hz;
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_request_display_refresh_rate(mnd_root_t *root, float hz)
+{
+	CHECK_NOT_NULL(root);
+
+	if (hz <= 0.f) {
+		PE("Invalid display refresh rate %f.\n", hz);
+		return MND_ERROR_INVALID_VALUE;
+	}
+
+	xrt_result_t xret = ipc_call_system_request_display_refresh_rate(&root->ipc_c, hz);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Display refresh rate %.2f Hz not supported.\n", hz);
+		return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+	case XRT_ERROR_COMPOSITOR_NOT_SUPPORTED:
+		PE("The compositor can not switch display refresh rate.\n");
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_TIMEOUT:
+		PE("Timed out waiting for the display refresh rate change.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to set display refresh rate (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}

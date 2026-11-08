@@ -519,6 +519,8 @@ comp_window_direct_wayland_create(struct comp_compositor *c)
 	w->base.base.set_title = _update_window_title;
 	w->base.base.c = c;
 
+	comp_window_direct_set_refresh_rate_fnptrs(&w->base);
+
 	return &w->base.base;
 }
 

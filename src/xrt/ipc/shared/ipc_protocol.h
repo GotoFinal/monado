@@ -353,6 +353,24 @@ struct ipc_client_list
 };
 
 /*!
+ * The display refresh rates the system supports and the current one, for the
+ * system level (no session needed) refresh rate control.
+ *
+ * @ingroup ipc
+ */
+struct ipc_display_refresh_rates
+{
+	//! Number of valid entries in @p rates_hz.
+	uint32_t count;
+
+	//! The current display refresh rate.
+	float current_hz;
+
+	//! Supported rates, ascending.
+	float rates_hz[XRT_MAX_SUPPORTED_REFRESH_RATES];
+};
+
+/*!
  * Which types of IO to block for a client.
  *
  * @ingroup ipc

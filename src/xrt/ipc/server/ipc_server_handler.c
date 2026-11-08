@@ -1706,6 +1706,57 @@ ipc_handle_system_get_hold_pose_when_off(volatile struct ipc_client_state *_ics,
 }
 
 xrt_result_t
+ipc_handle_system_get_display_refresh_rates(volatile struct ipc_client_state *_ics,
+                                            struct ipc_display_refresh_rates *out_rates)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	const struct xrt_system_compositor_info *info = &s->xsysc->info;
+
+	U_ZERO(out_rates);
+	out_rates->count = info->refresh_rate_count;
+	if (out_rates->count > ARRAY_SIZE(out_rates->rates_hz)) {
+		out_rates->count = ARRAY_SIZE(out_rates->rates_hz);
+	}
+	for (uint32_t i = 0; i < out_rates->count; i++) {
+		out_rates->rates_hz[i] = info->refresh_rates_hz[i];
+	}
+
+	xrt_result_t xret = xrt_syscomp_get_display_refresh_rate(s->xsysc, &out_rates->current_hz);
+	if (xret == XRT_ERROR_NOT_IMPLEMENTED) {
+		// Not switchable, the one advertised rate is the current one.
+		out_rates->current_hz = out_rates->count > 0 ? out_rates->rates_hz[0] : 0.f;
+		xret = XRT_SUCCESS;
+	}
+
+	return xret;
+}
+
+xrt_result_t
+ipc_handle_system_request_display_refresh_rate(volatile struct ipc_client_state *_ics, float display_refresh_rate_hz)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	IPC_INFO(s, "System display refresh rate change to %.2f Hz requested by client %u.", display_refresh_rate_hz,
+	         _ics->client_state.id);
+
+	xrt_result_t xret = xrt_syscomp_request_display_refresh_rate(s->xsysc, display_refresh_rate_hz);
+	if (xret != XRT_SUCCESS) {
+		IPC_WARN(s, "System display refresh rate change to %.2f Hz failed: %d", display_refresh_rate_hz, xret);
+	}
+
+	return xret;
+}
+
+xrt_result_t
 ipc_handle_system_get_client_session_running_state(volatile struct ipc_client_state *_ics,
                                                    uint32_t client_id,
                                                    struct xrt_compositor_session_running_state *out_running_state)

@@ -89,10 +89,17 @@ struct comp_compositor
 {
 	struct comp_base base;
 
-	//! The active view configurations
+	//! The active view configurations, protected by @ref view_config_lock after init.
 	struct xrt_view_config view_configs[XRT_MAX_COMPOSITOR_VIEW_CONFIGS_COUNT];
 	//! The amount of view configs
 	uint32_t view_config_count;
+
+	/*!
+	 * Protects @ref view_configs: they are read from client (IPC) threads
+	 * through @ref xrt_system_compositor::get_view_config and updated by
+	 * the render thread on a display mode switch.
+	 */
+	struct os_mutex view_config_lock;
 
 	//! The settings.
 	struct comp_settings settings;

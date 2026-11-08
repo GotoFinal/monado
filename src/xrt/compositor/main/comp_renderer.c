@@ -170,6 +170,22 @@ struct comp_renderer
 	bool shared_present_semaphore_wait_once;
 
 	//! @}
+
+	/*!
+	 * Timing of a target recreate (display mode switch), used to log how
+	 * long the display was black. Zero when nothing is being measured.
+	 */
+	struct
+	{
+		//! When the drain started, 0 if not measuring.
+		int64_t start_ns;
+
+		//! Log the next successful present.
+		bool log_first_present;
+
+		//! Log the next completed wait for present.
+		bool log_first_present_wait;
+	} recreate_timing;
 };
 
 
@@ -857,6 +873,14 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
 		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_str_result(ret));
 		return false;
 	}
+
+	if (r->recreate_timing.log_first_present) {
+		r->recreate_timing.log_first_present = false;
+		int64_t now_ns = os_monotonic_get_ns();
+		COMP_INFO(r->c, "Target recreate: first present queued %.2f ms after drain started",
+		          time_ns_to_ms_f(now_ns - r->recreate_timing.start_ns));
+	}
+
 	return true;
 }
 
@@ -882,6 +906,16 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 		(void)result;
 
 		assert(result != VK_ERROR_EXTENSION_NOT_PRESENT);
+
+		if (r->recreate_timing.log_first_present_wait) {
+			int64_t now_ns = os_monotonic_get_ns();
+			COMP_INFO(c, "Target recreate: first wait for present returned %s %.2f ms after drain started",
+			          vk_str_result(result), time_ns_to_ms_f(now_ns - r->recreate_timing.start_ns));
+			if (result == VK_SUCCESS) {
+				r->recreate_timing.log_first_present_wait = false;
+				r->recreate_timing.start_ns = 0;
+			}
+		}
 	} else {
 		/*
 		 * For direct mode this makes us wait until the last frame has been
@@ -896,6 +930,14 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 
 		// Do the acquire
 		renderer_acquire_swapchain_image(r);
+
+		if (r->recreate_timing.log_first_present_wait) {
+			r->recreate_timing.log_first_present_wait = false;
+			int64_t now_ns = os_monotonic_get_ns();
+			COMP_INFO(c, "Target recreate: first post-present acquire returned %.2f ms after drain started",
+			          time_ns_to_ms_f(now_ns - r->recreate_timing.start_ns));
+			r->recreate_timing.start_ns = 0;
+		}
 	}
 
 	// How long did it take?
@@ -1307,4 +1349,63 @@ comp_renderer_add_debug_vars(struct comp_renderer *self)
 	struct comp_renderer *r = self;
 
 	comp_mirror_add_debug_vars(&r->mirror_to_debug_gui, r->c);
+}
+
+void
+comp_renderer_drain_for_target_recreate(struct comp_renderer *r)
+{
+	COMP_TRACE_MARKER();
+
+	r->recreate_timing.start_ns = os_monotonic_get_ns();
+	r->recreate_timing.log_first_present = false;
+	r->recreate_timing.log_first_present_wait = false;
+
+	// Nothing may be in flight once we start tearing down.
+	renderer_wait_for_last_fence(r);
+	renderer_wait_queue_idle(r);
+
+	if (r->acquired_buffer >= 0) {
+		/*
+		 * Acquired early for the next frame (no present-wait path), the
+		 * swapchain is going away so there is nothing to present it to.
+		 */
+		COMP_DEBUG(r->c, "Dropping early acquired target image %d", r->acquired_buffer);
+	}
+
+	// Also resets acquired_buffer and fenced_buffer.
+	renderer_close_renderings_and_fences(r);
+
+	r->shared_present_semaphore_wait_once = false;
+
+	COMP_INFO(r->c, "Target recreate: renderer drained in %.2f ms",
+	          time_ns_to_ms_f(os_monotonic_get_ns() - r->recreate_timing.start_ns));
+}
+
+bool
+comp_renderer_recreate_target_images(struct comp_renderer *r)
+{
+	COMP_TRACE_MARKER();
+
+	if (!comp_target_check_ready(r->c->target)) {
+		COMP_WARN(r->c, "Target recreate: target not ready, no images created");
+		r->recreate_timing.start_ns = 0;
+		return false;
+	}
+
+	bool ready = renderer_ensure_images_and_renderings(r, true);
+
+	if (r->recreate_timing.start_ns != 0) {
+		int64_t now_ns = os_monotonic_get_ns();
+		COMP_INFO(r->c, "Target recreate: images and renderings %s %.2f ms after drain started",
+		          ready ? "recreated" : "FAILED", time_ns_to_ms_f(now_ns - r->recreate_timing.start_ns));
+	}
+
+	if (ready && r->recreate_timing.start_ns != 0) {
+		r->recreate_timing.log_first_present = true;
+		r->recreate_timing.log_first_present_wait = true;
+	} else {
+		r->recreate_timing.start_ns = 0;
+	}
+
+	return ready;
 }

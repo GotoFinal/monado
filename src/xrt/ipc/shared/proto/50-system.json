@@ -163,5 +163,17 @@
 			{"name": "id", "type": "uint32_t"},
 			{"name": "divisor", "type": "uint32_t"}
 		]
+	},
+
+	"system_get_display_refresh_rates": {
+		"out": [
+			{"name": "rates", "type": "struct ipc_display_refresh_rates"}
+		]
+	},
+
+	"system_request_display_refresh_rate": {
+		"in": [
+			{"name": "display_refresh_rate_hz", "type": "float"}
+		]
 	}
 }

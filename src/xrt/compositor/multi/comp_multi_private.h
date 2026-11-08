@@ -383,6 +383,42 @@ struct multi_system_compositor
 
 	//! Chroma key parameters in HSV space
 	struct xrt_layer_chroma_key_data chroma_key;
+
+	/*!
+	 * Display refresh rate switching. Requests come from client/IPC
+	 * threads but the native compositor may only be touched by the render
+	 * thread, so they are posted here and serviced by the render thread
+	 * between frames (also while no session is running).
+	 *
+	 * Everything in here is protected by @p lock, which is only ever held
+	 * briefly: never while calling into the native compositor and never
+	 * while taking another lock.
+	 */
+	struct
+	{
+		struct os_mutex lock;
+
+		//! A request has been posted and not yet picked up.
+		bool pending;
+
+		//! The render thread is currently servicing a request.
+		bool in_flight;
+
+		//! Rate of the pending request.
+		float requested_hz;
+
+		//! Incremented when a request has been serviced, result in @p result.
+		uint64_t serial;
+
+		//! Result of the last serviced request.
+		xrt_result_t result;
+
+		//! The current rate as last reported by the native compositor.
+		float current_hz;
+
+		//! Debug GUI: set to a rate to request it from the render thread, reset to 0 when picked up.
+		float debug_request_hz;
+	} refresh;
 };
 
 /*!
@@ -406,6 +442,29 @@ multi_system_compositor(struct xrt_system_compositor *xsc)
  */
 void
 multi_system_compositor_update_session_status(struct multi_system_compositor *msc, bool active);
+
+/*!
+ * Post a display refresh rate request to the render thread and wait for it to
+ * be serviced (with a timeout), see @ref multi_system_compositor::refresh.
+ * Safe to call from any thread except the render thread itself.
+ *
+ * @ingroup comp_multi
+ * @private @memberof multi_system_compositor
+ */
+xrt_result_t
+multi_system_compositor_request_display_refresh_rate(struct multi_system_compositor *msc,
+                                                     float display_refresh_rate_hz);
+
+/*!
+ * Get the current display refresh rate as cached from the native compositor,
+ * safe to call from any thread.
+ *
+ * @ingroup comp_multi
+ * @private @memberof multi_system_compositor
+ */
+xrt_result_t
+multi_system_compositor_get_display_refresh_rate(struct multi_system_compositor *msc,
+                                                 float *out_display_refresh_rate_hz);
 
 
 #ifdef __cplusplus

@@ -17,11 +17,35 @@ extern "C" {
 #endif
 
 
+/*!
+ * Enumerate (and cache on the target) the modes of @p display, select the
+ * startup mode from the settings or automatically and create the surface for
+ * it, see @ref comp_window_direct_create_surface_for_mode.
+ */
 VkResult
 comp_window_direct_create_surface(struct comp_target_swapchain *cts,
                                   VkDisplayKHR display,
                                   uint32_t width,
                                   uint32_t height);
+
+/*!
+ * Create the @p VkSurfaceKHR for one of the cached modes (index into
+ * @ref comp_target_swapchain::direct_modes), overriding the target extents to
+ * the mode size and updating the compositor's frame interval to the mode's
+ * refresh rate. The target must not already have a surface.
+ */
+VkResult
+comp_window_direct_create_surface_for_mode(struct comp_target_swapchain *cts, VkDisplayKHR display, int32_t mode_index);
+
+/*!
+ * Set the @ref comp_target refresh rate functions (get_refresh_rates,
+ * get_current_refresh_rate and request_refresh_rate) to the direct mode
+ * implementations, which switch between the cached display modes at runtime.
+ * Call from the creation function of direct mode targets that create their
+ * surface with @ref comp_window_direct_create_surface.
+ */
+void
+comp_window_direct_set_refresh_rate_fnptrs(struct comp_target_swapchain *cts);
 
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
 

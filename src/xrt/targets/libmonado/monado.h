@@ -926,6 +926,64 @@ mnd_root_set_default_frame_divisor(mnd_root_t *root, uint32_t divisor);
 mnd_result_t
 mnd_root_set_client_frame_divisor(mnd_root_t *root, uint32_t client_id, uint32_t divisor);
 
+/*!
+ * Maximum number of display refresh rates @ref mnd_root_get_display_refresh_rates returns.
+ *
+ * Supported in version 1.12 and above.
+ */
+#define MND_MAX_DISPLAY_REFRESH_RATES 16
+
+/*!
+ * Get the display refresh rates (in Hz) the headset supports, this does not
+ * need an OpenXR session to be running.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root          The libmonado state.
+ * @param[out] out_count    Number of rates written to @p out_rates_hz.
+ * @param[out] out_rates_hz Array with room for @ref MND_MAX_DISPLAY_REFRESH_RATES
+ *                          floats, filled in ascending order. May be NULL to
+ *                          only query the count.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_display_refresh_rates(mnd_root_t *root, uint32_t *out_count, float *out_rates_hz);
+
+/*!
+ * Get the current display refresh rate (in Hz) of the headset.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root        The libmonado state.
+ * @param[out] out_hz The current refresh rate.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_display_refresh_rate(mnd_root_t *root, float *out_hz);
+
+/*!
+ * Request the headset to switch to the given display refresh rate (in Hz),
+ * must be one of the rates from @ref mnd_root_get_display_refresh_rates. This
+ * does not need an OpenXR session to be running; running sessions get a
+ * display-refresh-rate-changed event. Blocks until the compositor has
+ * applied the change (a few hundred milliseconds, the display goes black for
+ * the mode set) or a timeout of a few seconds.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root The libmonado state.
+ * @param hz   The requested refresh rate.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if the rate is not
+ *         supported, MND_ERROR_UNSUPPORTED_OPERATION if the compositor can not
+ *         switch rates, MND_ERROR_OPERATION_FAILED otherwise (including the
+ *         compositor failing to switch and reverting to the old rate).
+ */
+mnd_result_t
+mnd_root_request_display_refresh_rate(mnd_root_t *root, float hz);
+
 #ifdef __cplusplus
 }
 #endif

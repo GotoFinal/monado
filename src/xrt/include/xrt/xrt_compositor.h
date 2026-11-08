@@ -2547,6 +2547,25 @@ struct xrt_system_compositor
 	                                struct xrt_view_config *out_view_config);
 
 	/*!
+	 * Optional: get the current display refresh rate of the system, in Hz.
+	 * Works without any session, the available rates are listed in
+	 * @ref xrt_system_compositor_info::refresh_rates_hz.
+	 */
+	xrt_result_t (*get_display_refresh_rate)(struct xrt_system_compositor *xsc, float *out_display_refresh_rate_hz);
+
+	/*!
+	 * Optional: request a display refresh rate change for the whole
+	 * system (not tied to a session), blocks until the change has been
+	 * applied by the compositor or a timeout is hit. All sessions are
+	 * notified with @ref XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE.
+	 *
+	 * @return XRT_SUCCESS, XRT_TIMEOUT if the compositor did not get to it
+	 *         in time (it may still happen later), XRT_ERROR_INVALID_ARGUMENT
+	 *         if the rate is not supported or another error.
+	 */
+	xrt_result_t (*request_display_refresh_rate)(struct xrt_system_compositor *xsc, float display_refresh_rate_hz);
+
+	/*!
 	 * Optional: memory of the GPU the system composites on, see
 	 * @ref xrt_compositor::get_gpu_memory_info. Safe to call from any
 	 * thread.
@@ -2752,6 +2771,42 @@ xrt_syscomp_get_view_config(struct xrt_system_compositor *xsc,
                             struct xrt_view_config *out_view_config)
 {
 	return xsc->get_view_config(xsc, view_type, out_view_config);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::get_display_refresh_rate
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_get_display_refresh_rate(struct xrt_system_compositor *xsc, float *out_display_refresh_rate_hz)
+{
+	if (xsc->get_display_refresh_rate == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->get_display_refresh_rate(xsc, out_display_refresh_rate_hz);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::request_display_refresh_rate
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_request_display_refresh_rate(struct xrt_system_compositor *xsc, float display_refresh_rate_hz)
+{
+	if (xsc->request_display_refresh_rate == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->request_display_refresh_rate(xsc, display_refresh_rate_hz);
 }
 
 /*!

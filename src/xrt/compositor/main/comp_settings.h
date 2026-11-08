@@ -108,6 +108,13 @@ struct comp_settings
 
 	//! Try to choose the mode with this index for direct mode
 	int desired_mode;
+
+	/*!
+	 * Try to choose the direct mode with this refresh rate (Hz) at
+	 * startup, only used when @p desired_mode is not set. Zero or
+	 * negative means not set.
+	 */
+	float desired_refresh_rate_hz;
 };
 
 /*!

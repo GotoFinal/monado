@@ -39,6 +39,9 @@ typedef enum op_mode
 	MODE_SET_BRIGHTNESS,
 	MODE_SET_CONTROLLER_FREEZE,
 	MODE_HOLD_POSE,
+	MODE_LIST_REFRESH_RATES,
+	MODE_GET_REFRESH_RATE,
+	MODE_SET_REFRESH_RATE,
 	MODE_GET_SCALE,
 	MODE_SET_SCALE,
 	MODE_SCALE_CLIENT,
@@ -580,6 +583,80 @@ fps_divisor_client(struct ipc_connection *ipc_c, int client_id, const char *valu
 	return 0;
 }
 
+int
+list_refresh_rates(struct ipc_connection *ipc_c)
+{
+	struct ipc_display_refresh_rates rates = {0};
+
+	xrt_result_t r = ipc_call_system_get_display_refresh_rates(ipc_c, &rates);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get display refresh rates (%d).\n", r);
+		return 1;
+	}
+
+	for (uint32_t i = 0; i < rates.count; i++) {
+		bool current = (int)(rates.rates_hz[i] * 100.f) == (int)(rates.current_hz * 100.f);
+		P("%.2f%s\n", rates.rates_hz[i], current ? " (current)" : "");
+	}
+
+	return 0;
+}
+
+int
+get_refresh_rate(struct ipc_connection *ipc_c)
+{
+	struct ipc_display_refresh_rates rates = {0};
+
+	xrt_result_t r = ipc_call_system_get_display_refresh_rates(ipc_c, &rates);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get display refresh rate (%d).\n", r);
+		return 1;
+	}
+
+	P("%.2f\n", rates.current_hz);
+
+	return 0;
+}
+
+int
+set_refresh_rate(struct ipc_connection *ipc_c, const char *value)
+{
+	if (value == NULL || value[0] == '\0') {
+		PE("--set-refresh-rate needs a rate in Hz.\n");
+		return 1;
+	}
+
+	char *end = NULL;
+	float hz = strtof(value, &end);
+	if (end == value || hz <= 0.f) {
+		PE("Invalid refresh rate '%s'.\n", value);
+		return 1;
+	}
+
+	xrt_result_t r = ipc_call_system_request_display_refresh_rate(ipc_c, hz);
+	switch (r) {
+	case XRT_SUCCESS: break;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Refresh rate %.2f Hz is not supported, see --list-refresh-rates.\n", hz);
+		return 1;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+	case XRT_ERROR_COMPOSITOR_NOT_SUPPORTED: PE("The compositor can not switch refresh rate.\n"); return 1;
+	case XRT_TIMEOUT: PE("Timed out waiting for the refresh rate change, it may still happen.\n"); return 1;
+	default: PE("Failed to set refresh rate to %.2f Hz (%d).\n", hz, r); return 1;
+	}
+
+	struct ipc_display_refresh_rates rates = {0};
+	r = ipc_call_system_get_display_refresh_rates(ipc_c, &rates);
+	if (r != XRT_SUCCESS) {
+		PE("Switched, but failed to read back the refresh rate (%d).\n", r);
+		return 1;
+	}
+
+	P("Set refresh rate to %.2f Hz\n", rates.current_hz);
+
+	return 0;
+}
+
 enum LongOptions
 {
 	OPTION_DEVICE = 1,
@@ -588,6 +665,9 @@ enum LongOptions
 	OPTION_FREEZE,
 	OPTION_UNFREEZE,
 	OPTION_HOLD_POSE,
+	OPTION_LIST_REFRESH_RATES,
+	OPTION_GET_REFRESH_RATE,
+	OPTION_SET_REFRESH_RATE,
 	OPTION_GET_SCALE,
 	OPTION_SET_SCALE,
 	OPTION_SCALE_CLIENT,
@@ -602,6 +682,7 @@ main(int argc, char *argv[])
 	op_mode_t op_mode = MODE_GET;
 
 	// parse arguments
+	const char *refresh_rate = NULL;
 	int c;
 	int s_val = 0;
 	int device_val = -1;
@@ -611,6 +692,9 @@ main(int argc, char *argv[])
 	const char *value = NULL;
 
 	static struct option long_options[] = {
+	    {"list-refresh-rates", no_argument, NULL, OPTION_LIST_REFRESH_RATES},
+	    {"get-refresh-rate", no_argument, NULL, OPTION_GET_REFRESH_RATE},
+	    {"set-refresh-rate", required_argument, NULL, OPTION_SET_REFRESH_RATE},
 	    {"device", required_argument, NULL, OPTION_DEVICE},
 	    {"get-brightness", no_argument, NULL, OPTION_GET_BRIGHTNESS},
 	    {"set-brightness", required_argument, NULL, OPTION_SET_BRIGHTNESS},
@@ -699,6 +783,13 @@ main(int argc, char *argv[])
 			op_mode = MODE_FPS_DIVISOR_CLIENT;
 			break;
 		}
+		case OPTION_LIST_REFRESH_RATES: op_mode = MODE_LIST_REFRESH_RATES; break;
+		case OPTION_GET_REFRESH_RATE: op_mode = MODE_GET_REFRESH_RATE; break;
+		case OPTION_SET_REFRESH_RATE: {
+			refresh_rate = optarg;
+			op_mode = MODE_SET_REFRESH_RATE;
+			break;
+		}
 		case '?':
 			if (optopt == 's') {
 				PE("Option -s requires an id to set.\n");
@@ -716,6 +807,10 @@ main(int argc, char *argv[])
 				PE("    --unfreeze <id>: Resume live controller tracking for a client\n");
 				PE("    --hold-pose[=on|off]: Whether powered-off controllers hold their last pose "
 				   "(no value: print the current mode)\n");
+				PE("    --list-refresh-rates: List the supported display refresh rates (Hz)\n");
+				PE("    --get-refresh-rate: Print the current display refresh rate (Hz)\n");
+				PE("    --set-refresh-rate <hz>: Switch the display refresh rate, no OpenXR session "
+				   "needed\n");
 				PE("    --get-scale: Print the default render scale in percent\n");
 				PE("    --set-scale <percent>: Set the default render scale for all clients, in percent "
 				   "of the recommended pixel count as in SteamVR (10-500)\n");
@@ -763,6 +858,9 @@ main(int argc, char *argv[])
 	}
 
 	switch (op_mode) {
+	case MODE_LIST_REFRESH_RATES: exit(list_refresh_rates(&ipc_c)); break;
+	case MODE_GET_REFRESH_RATE: exit(get_refresh_rate(&ipc_c)); break;
+	case MODE_SET_REFRESH_RATE: exit(set_refresh_rate(&ipc_c, refresh_rate)); break;
 	case MODE_GET: exit(get_mode(&ipc_c)); break;
 	case MODE_SET_PRIMARY: exit(set_primary(&ipc_c, s_val)); break;
 	case MODE_SET_FOCUSED: exit(set_focused(&ipc_c, s_val)); break;

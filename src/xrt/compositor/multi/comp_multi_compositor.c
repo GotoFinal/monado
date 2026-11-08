@@ -850,7 +850,13 @@ multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_
 
 	struct multi_compositor *mc = multi_compositor(xc);
 
+#ifdef XRT_OS_ANDROID
+	// The Android rate is owned by the platform, always ask it.
 	return xrt_comp_get_display_refresh_rate(&mc->msc->xcn->base, out_display_refresh_rate_hz);
+#else
+	// Only the render thread may touch the native compositor, use the cached value.
+	return multi_system_compositor_get_display_refresh_rate(mc->msc, out_display_refresh_rate_hz);
+#endif
 }
 
 static xrt_result_t
@@ -860,9 +866,17 @@ multi_compositor_request_display_refresh_rate(struct xrt_compositor *xc, float d
 
 	struct multi_compositor *mc = multi_compositor(xc);
 
+#ifndef XRT_OS_ANDROID
+	/*
+	 * Called from the client's thread: the switch recreates the target
+	 * swapchain so it has to run on the render thread, post it there and
+	 * wait. All sessions (including this one) get the change event from
+	 * the render thread.
+	 */
+	return multi_system_compositor_request_display_refresh_rate(mc->msc, display_refresh_rate_hz);
+#else
 	xrt_comp_request_display_refresh_rate(&mc->msc->xcn->base, display_refresh_rate_hz);
 
-#ifdef XRT_OS_ANDROID
 	// TODO: notify the display refresh changed event by android display callback function.
 	float current_refresh_rate_hz =
 	    android_custom_surface_get_display_refresh_rate(android_globals_get_vm(), android_globals_get_context());

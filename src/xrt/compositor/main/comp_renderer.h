@@ -63,6 +63,35 @@ comp_renderer_draw(struct comp_renderer *r);
 void
 comp_renderer_add_debug_vars(struct comp_renderer *self);
 
+/*!
+ * Make the renderer stop referencing the target's images so that the target
+ * can be torn down and recreated (e.g. a display mode switch): waits for the
+ * GPU to go idle, destroys the per-image renderings and fences and drops any
+ * image that was acquired early for the next frame.
+ *
+ * Must be called from the render thread between two frames, follow with
+ * @ref comp_renderer_recreate_target_images.
+ *
+ * @public @memberof comp_renderer
+ * @ingroup comp_main
+ */
+void
+comp_renderer_drain_for_target_recreate(struct comp_renderer *r);
+
+/*!
+ * (Re)create the target images and the renderings for them after
+ * @ref comp_renderer_drain_for_target_recreate, also arms the logging of the
+ * first present and present-wait after the recreate so that the time the
+ * display spends black can be measured from the log.
+ *
+ * @return true if the target is ready and has images.
+ *
+ * @public @memberof comp_renderer
+ * @ingroup comp_main
+ */
+bool
+comp_renderer_recreate_target_images(struct comp_renderer *r);
+
 #ifdef __cplusplus
 }
 #endif
