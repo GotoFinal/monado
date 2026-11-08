@@ -31,6 +31,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <assert.h>
+#include <math.h>
 
 
 struct mnd_root
@@ -1225,4 +1226,62 @@ mnd_root_request_display_refresh_rate(mnd_root_t *root, float hz)
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Failed to set display refresh rate (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
 	}
+}
+
+static bool
+is_valid_color_gain_channel(float value)
+{
+	// NaN fails both comparisons.
+	return isfinite(value) && value >= 0.0f && value <= 1.0f;
+}
+
+mnd_result_t
+mnd_root_set_display_color_gain(mnd_root_t *root, float r, float g, float b)
+{
+	CHECK_NOT_NULL(root);
+
+	if (!is_valid_color_gain_channel(r) || !is_valid_color_gain_channel(g) || !is_valid_color_gain_channel(b)) {
+		PE("Invalid display colour gain %f, %f, %f, each channel must be in [0, 1].\n", r, g, b);
+		return MND_ERROR_INVALID_VALUE;
+	}
+
+	struct xrt_colour_rgb_f32 gain = {r, g, b};
+	xrt_result_t xret = ipc_call_system_set_display_color_gain(&root->ipc_c, &gain);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Display colour gain %f, %f, %f rejected by the service.\n", r, g, b);
+		return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+		PE("The compositor can not apply a display colour gain.\n");
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to set display colour gain (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_display_color_gain(mnd_root_t *root, float *out_r, float *out_g, float *out_b)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_r);
+	CHECK_NOT_NULL(out_g);
+	CHECK_NOT_NULL(out_b);
+
+	struct xrt_colour_rgb_f32 gain = {0};
+	xrt_result_t xret = ipc_call_system_get_display_color_gain(&root->ipc_c, &gain);
+	switch (xret) {
+	case XRT_SUCCESS: break;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+		PE("The compositor has no display colour gain.\n");
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to get display colour gain (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_r = gain.r;
+	*out_g = gain.g;
+	*out_b = gain.b;
+
+	return MND_SUCCESS;
 }

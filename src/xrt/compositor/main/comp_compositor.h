@@ -104,6 +104,19 @@ struct comp_compositor
 	//! The settings.
 	struct comp_settings settings;
 
+	/*!
+	 * The current display colour gain (white point tint), seeded from
+	 * @ref comp_settings::color_gain. Set from IPC threads through
+	 * @ref xrt_compositor::set_display_color_gain and read by the render
+	 * thread once per frame, so it is protected by @p mutex which is only
+	 * ever held for the copy.
+	 */
+	struct
+	{
+		struct os_mutex mutex;
+		struct xrt_colour_rgb_f32 value;
+	} color_gain;
+
 	//! The device we are displaying to.
 	struct xrt_device *xdev;
 
@@ -187,6 +200,21 @@ static inline struct comp_compositor *
 comp_compositor(struct xrt_compositor *xc)
 {
 	return (struct comp_compositor *)xc;
+}
+
+/*!
+ * Get the current display colour gain, safe to call from any thread.
+ *
+ * @private @memberof comp_compositor
+ */
+static inline struct xrt_colour_rgb_f32
+comp_compositor_get_color_gain(struct comp_compositor *c)
+{
+	os_mutex_lock(&c->color_gain.mutex);
+	struct xrt_colour_rgb_f32 gain = c->color_gain.value;
+	os_mutex_unlock(&c->color_gain.mutex);
+
+	return gain;
 }
 
 /*!

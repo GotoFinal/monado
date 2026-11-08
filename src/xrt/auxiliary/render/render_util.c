@@ -184,6 +184,20 @@ render_calc_time_warp_projection(const struct xrt_fov *fov, struct xrt_matrix_4x
 }
 
 void
+render_calc_color_gain_data(const struct xrt_colour_rgb_f32 *gain, struct render_color_gain_data *out_data)
+{
+	// Exactly one is the identity, skip the work and keep the output bit identical.
+	bool unity = gain == NULL || (gain->r == 1.0f && gain->g == 1.0f && gain->b == 1.0f);
+
+	*out_data = (struct render_color_gain_data){
+	    .r = unity ? 1.0f : gain->r,
+	    .g = unity ? 1.0f : gain->g,
+	    .b = unity ? 1.0f : gain->b,
+	    .enabled = unity ? 0.0f : 1.0f,
+	};
+}
+
+void
 render_calc_uv_to_tangent_lengths_rect(const struct xrt_fov *fov, struct xrt_normalized_rect *out_rect)
 {
 	const struct xrt_fov copy = *fov;

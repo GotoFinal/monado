@@ -29,6 +29,10 @@ layout(set = 0, binding = 3, std140) uniform restrict Config
 	vec4 post_transform[2];
 	mat4 transform_timewarp_scanout_begin[2];
 	mat4 transform_timewarp_scanout_end[2];
+
+	// Final output colour gain (white point tint), w != 0 means apply it.
+	// Must match render_color_gain_data in C code.
+	vec4 color_gain;
 }ubo;
 
 
@@ -137,6 +141,13 @@ void main()
 	    texture(source[iz], g_uv).g, //
 	    texture(source[iz], b_uv).b, //
 	    1);                          //
+
+	// Output colour gain, on linear colour before the sRGB encoding. The
+	// branch is uniform for the whole dispatch, with a unity gain it's
+	// skipped so the output is bit identical to having no gain at all.
+	if (ubo.color_gain.w != 0.0) {
+		colour.rgb = clamp(colour.rgb * ubo.color_gain.rgb, 0.0, 1.0);
+	}
 
 	// Do colour correction here since there are no automatic conversion in hardware available.
 	colour = vec4(from_linear_to_srgb(colour.rgb), 1);

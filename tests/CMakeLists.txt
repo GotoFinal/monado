@@ -48,6 +48,7 @@ if(XRT_HAVE_VULKAN)
 		tests_comp_client_vulkan
 		tests_uv_to_tangent
 		tests_render_pipeline_cache
+		tests_render_color_gain
 		)
 endif()
 if(XRT_FEATURE_OPENXR)
@@ -159,6 +160,9 @@ if(XRT_HAVE_VULKAN)
 		tests_render_pipeline_cache SYSTEM PRIVATE ${_aux_shaders_binary_dir}
 		)
 	add_dependencies(tests_render_pipeline_cache aux_shaders render_shader_specialization)
+	target_link_libraries(
+		tests_render_color_gain PRIVATE aux_render comp_util aux_vk xrt-interfaces
+		)
 endif()
 
 if(XRT_FEATURE_OPENXR)

@@ -1005,6 +1005,28 @@ system_compositor_request_display_refresh_rate(struct xrt_system_compositor *xsc
 	return multi_system_compositor_request_display_refresh_rate(msc, display_refresh_rate_hz);
 }
 
+/*
+ * The native compositor's colour gain functions only store or copy a value
+ * under their own lock (picked up by the render thread every frame), so unlike
+ * the refresh rate they are safe to call straight from client/IPC threads.
+ */
+
+static xrt_result_t
+system_compositor_set_display_color_gain(struct xrt_system_compositor *xsc, const struct xrt_colour_rgb_f32 *gain)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return xrt_comp_set_display_color_gain(&msc->xcn->base, gain);
+}
+
+static xrt_result_t
+system_compositor_get_display_color_gain(struct xrt_system_compositor *xsc, struct xrt_colour_rgb_f32 *out_gain)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return xrt_comp_get_display_color_gain(&msc->xcn->base, out_gain);
+}
+
 // Only asks the driver, safe from any thread like the colour gain above.
 static xrt_result_t
 system_compositor_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info)
@@ -1171,6 +1193,8 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->xmcc.session_get_running_state = system_compositor_session_get_running_state;
 	msc->base.get_display_refresh_rate = system_compositor_get_display_refresh_rate;
 	msc->base.request_display_refresh_rate = system_compositor_request_display_refresh_rate;
+	msc->base.set_display_color_gain = system_compositor_set_display_color_gain;
+	msc->base.get_display_color_gain = system_compositor_get_display_color_gain;
 	msc->base.get_gpu_memory_info = system_compositor_get_gpu_memory_info;
 	msc->xmcc.set_frame_divisor = system_compositor_set_frame_divisor;
 	msc->base.xmcc = &msc->xmcc;

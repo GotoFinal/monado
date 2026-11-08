@@ -11,6 +11,9 @@
 #include "util/u_debug.h"
 #include "comp_settings.h"
 
+#include <math.h>
+#include <stdlib.h>
+
 #ifdef XRT_OS_ANDROID
 #define USE_COMPUTE_DEFAULT false
 #else
@@ -38,6 +41,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(xcb_fullscreen, "XRT_COMPOSITOR_XCB_FULLSCREEN", fals
 DEBUG_GET_ONCE_NUM_OPTION(xcb_display, "XRT_COMPOSITOR_XCB_DISPLAY", -1)
 DEBUG_GET_ONCE_NUM_OPTION(default_framerate, "XRT_COMPOSITOR_DEFAULT_FRAMERATE", 60)
 DEBUG_GET_ONCE_BOOL_OPTION(compute, "XRT_COMPOSITOR_COMPUTE", USE_COMPUTE_DEFAULT)
+DEBUG_GET_ONCE_OPTION(color_gain, "XRT_COMPOSITOR_COLOR_GAIN", NULL)
 // clang-format on
 
 static inline void
@@ -53,6 +57,64 @@ add_format(struct comp_settings *s, VkFormat format)
 
 	s->formats[count++] = format;
 	s->format_count = count;
+}
+
+/*!
+ * Parse "r,g,b" (whitespace allowed around the numbers), returns false if the
+ * string isn't exactly three numbers.
+ */
+static bool
+parse_color_gain(const char *str, struct xrt_colour_rgb_f32 *out_gain)
+{
+	float values[3];
+	const char *ptr = str;
+
+	for (int i = 0; i < 3; i++) {
+		char *end = NULL;
+		values[i] = strtof(ptr, &end);
+		if (end == ptr) {
+			return false;
+		}
+
+		while (*end == ' ' || *end == '\t') {
+			end++;
+		}
+
+		// Two separating commas then the end of the string.
+		if (i < 2 ? *end != ',' : *end != '\0') {
+			return false;
+		}
+
+		ptr = end + 1;
+	}
+
+	*out_gain = (struct xrt_colour_rgb_f32){values[0], values[1], values[2]};
+
+	return true;
+}
+
+static struct xrt_colour_rgb_f32
+get_initial_color_gain(void)
+{
+	const struct xrt_colour_rgb_f32 unity = {1.0f, 1.0f, 1.0f};
+	const char *str = debug_get_option_color_gain();
+
+	if (str == NULL || str[0] == '\0') {
+		return unity;
+	}
+
+	struct xrt_colour_rgb_f32 gain;
+	if (!parse_color_gain(str, &gain)) {
+		U_LOG_E("XRT_COMPOSITOR_COLOR_GAIN='%s' is not \"r,g,b\", ignoring it.", str);
+		return unity;
+	}
+
+	if (!comp_settings_color_gain_is_valid(&gain)) {
+		U_LOG_E("XRT_COMPOSITOR_COLOR_GAIN='%s' has a channel outside [0, 1], ignoring it.", str);
+		return unity;
+	}
+
+	return gain;
 }
 
 static VkPresentModeKHR
@@ -92,6 +154,21 @@ get_desired_present_mode(void)
  * 'Exported' functions.
  *
  */
+
+bool
+comp_settings_color_gain_is_valid(const struct xrt_colour_rgb_f32 *gain)
+{
+	const float channels[3] = {gain->r, gain->g, gain->b};
+
+	for (int i = 0; i < 3; i++) {
+		// NaN fails both comparisons.
+		if (!isfinite(channels[i]) || !(channels[i] >= 0.0f && channels[i] <= 1.0f)) {
+			return false;
+		}
+	}
+
+	return true;
+}
 
 void
 comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
@@ -176,6 +253,7 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 	s->desired_mode = debug_get_num_option_desired_mode();
 	s->desired_refresh_rate_hz = debug_get_float_option_desired_refresh_rate();
 	s->viewport_scale = debug_get_num_option_scale_percentage() / 100.0;
+	s->color_gain = get_initial_color_gain();
 
 
 	s->nvidia_display = debug_get_option_nvidia_display();

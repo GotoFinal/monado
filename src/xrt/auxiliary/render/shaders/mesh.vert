@@ -18,6 +18,9 @@ layout (binding = 1, std140) uniform Config
 	vec4 pre_transform;
 	mat4 transform_scanout_begin;
 	mat4 transform_scanout_end;
+
+	// Only used by the fragment shader, see mesh.frag.
+	vec4 color_gain;
 } ubo;
 
 layout (location = 0)  in vec4 in_pos_ruv;

@@ -1181,6 +1181,9 @@ comp_renderer_draw(struct comp_renderer *r)
 	    fast_path,        //
 	    &c->scratch);     //
 
+	// Picked up once per frame, applied by the distortion shaders only.
+	frame_state.data.color_gain = comp_compositor_get_color_gain(c);
+
 	bool use_compute = r->settings->use_compute;
 	struct render_gfx render_g = {0};
 	struct render_compute render_c = {0};

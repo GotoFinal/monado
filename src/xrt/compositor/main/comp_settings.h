@@ -115,6 +115,14 @@ struct comp_settings
 	 * negative means not set.
 	 */
 	float desired_refresh_rate_hz;
+
+	/*!
+	 * Initial display colour gain (white point tint) the distorted output
+	 * is multiplied with, from XRT_COMPOSITOR_COLOR_GAIN="r,g,b". Defaults
+	 * to (1, 1, 1), which leaves the output untouched. Changeable at
+	 * runtime, the current value lives in @ref comp_compositor.
+	 */
+	struct xrt_colour_rgb_f32 color_gain;
 };
 
 /*!
@@ -124,6 +132,14 @@ struct comp_settings
  */
 void
 comp_settings_init(struct comp_settings *s, struct xrt_device *xdev);
+
+/*!
+ * Is the given display colour gain valid, each channel finite and in [0, 1].
+ *
+ * @ingroup comp_main
+ */
+bool
+comp_settings_color_gain_is_valid(const struct xrt_colour_rgb_f32 *gain);
 
 
 #ifdef __cplusplus

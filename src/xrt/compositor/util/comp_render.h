@@ -186,6 +186,14 @@ struct comp_render_dispatch_data
 	//! Very often true, can be disabled for debugging.
 	bool do_timewarp;
 
+	/*!
+	 * Gain the final (linear) output colour of the distortion step is
+	 * multiplied with before it is written to the target, a white point
+	 * tint. Set to (1, 1, 1) by @ref comp_render_initial_init, which the
+	 * shaders skip completely. Does not affect the squash (scratch) images.
+	 */
+	struct xrt_colour_rgb_f32 color_gain;
+
 	struct
 	{
 		//! Has this struct been setup to use the target.
@@ -234,6 +242,7 @@ comp_render_initial_init(struct comp_render_dispatch_data *data, bool fast_path,
 
 	data->fast_path = fast_path;
 	data->do_timewarp = do_timewarp;
+	data->color_gain = (struct xrt_colour_rgb_f32){1.0f, 1.0f, 1.0f};
 }
 
 /*!

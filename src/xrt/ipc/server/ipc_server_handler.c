@@ -1757,6 +1757,38 @@ ipc_handle_system_request_display_refresh_rate(volatile struct ipc_client_state 
 }
 
 xrt_result_t
+ipc_handle_system_get_display_color_gain(volatile struct ipc_client_state *_ics, struct xrt_colour_rgb_f32 *out_gain)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	return xrt_syscomp_get_display_color_gain(s->xsysc, out_gain);
+}
+
+xrt_result_t
+ipc_handle_system_set_display_color_gain(volatile struct ipc_client_state *_ics, const struct xrt_colour_rgb_f32 *gain)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	IPC_DEBUG(s, "Display colour gain %f, %f, %f requested by client %u.", gain->r, gain->g, gain->b,
+	          _ics->client_state.id);
+
+	xrt_result_t xret = xrt_syscomp_set_display_color_gain(s->xsysc, gain);
+	if (xret != XRT_SUCCESS) {
+		IPC_WARN(s, "Setting the display colour gain failed: %d", xret);
+	}
+
+	return xret;
+}
+
+xrt_result_t
 ipc_handle_system_get_client_session_running_state(volatile struct ipc_client_state *_ics,
                                                    uint32_t client_id,
                                                    struct xrt_compositor_session_running_state *out_running_state)

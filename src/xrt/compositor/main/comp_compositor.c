@@ -379,6 +379,34 @@ compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_displa
 	return XRT_SUCCESS;
 }
 
+static xrt_result_t
+compositor_set_display_color_gain(struct xrt_compositor *xc, const struct xrt_colour_rgb_f32 *gain)
+{
+	struct comp_compositor *c = comp_compositor(xc);
+
+	if (!comp_settings_color_gain_is_valid(gain)) {
+		COMP_WARN(c, "Rejected display colour gain %f, %f, %f: each channel must be in [0, 1].", gain->r,
+		          gain->g, gain->b);
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	os_mutex_lock(&c->color_gain.mutex);
+	c->color_gain.value = *gain;
+	os_mutex_unlock(&c->color_gain.mutex);
+
+	COMP_INFO(c, "Display colour gain set to %.4f, %.4f, %.4f.", gain->r, gain->g, gain->b);
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+compositor_get_display_color_gain(struct xrt_compositor *xc, struct xrt_colour_rgb_f32 *out_gain)
+{
+	*out_gain = comp_compositor_get_color_gain(comp_compositor(xc));
+
+	return XRT_SUCCESS;
+}
+
 /*
  * Free GPU memory as VK_EXT_memory_budget reports it. The budget of a heap is
  * what this process may have allocated in total, so budget minus our own usage
@@ -649,6 +677,7 @@ compositor_destroy(struct xrt_compositor *xc)
 	u_frame_times_widget_teardown(&c->compositor_frame_times);
 
 	os_mutex_destroy(&c->view_config_lock);
+	os_mutex_destroy(&c->color_gain.mutex);
 
 	comp_base_fini(&c->base);
 
@@ -1302,6 +1331,8 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	iface->layer_commit = compositor_layer_commit;
 	iface->get_display_refresh_rate = compositor_get_display_refresh_rate;
 	iface->request_display_refresh_rate = compositor_request_display_refresh_rate;
+	iface->set_display_color_gain = compositor_set_display_color_gain;
+	iface->get_display_color_gain = compositor_get_display_color_gain;
 	iface->get_gpu_memory_info = compositor_get_gpu_memory_info;
 	iface->destroy = compositor_destroy;
 	c->frame.waited.id = -1;
@@ -1332,9 +1363,17 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	comp_base_init(&c->base);
 
 	os_mutex_init(&c->view_config_lock);
+	os_mutex_init(&c->color_gain.mutex);
 
 	// Init the settings to default.
 	comp_settings_init(&c->settings, xdev);
+
+	// The display colour gain starts out at the setting, changeable at runtime.
+	c->color_gain.value = c->settings.color_gain;
+	if (c->color_gain.value.r != 1.0f || c->color_gain.value.g != 1.0f || c->color_gain.value.b != 1.0f) {
+		COMP_INFO(c, "Display colour gain %.4f, %.4f, %.4f (XRT_COMPOSITOR_COLOR_GAIN).", c->color_gain.value.r,
+		          c->color_gain.value.g, c->color_gain.value.b);
+	}
 
 	// Init these before the renderer, not all might be used.
 	chl_scratch_init(&c->scratch);

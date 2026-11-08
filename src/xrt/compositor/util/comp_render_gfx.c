@@ -535,6 +535,9 @@ crg_distortion_common(struct render_gfx *render,
 		    .post_transform = md->views[i].src_norm_rect,
 		};
 
+		// Final output colour gain, applied by the fragment shader.
+		render_calc_color_gain_data(&d->color_gain, &data.color_gain);
+
 		// Extra arguments for timewarp.
 		if (do_timewarp) {
 			data.pre_transform = d->views[i].pre_transform;

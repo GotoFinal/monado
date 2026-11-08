@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 12
+#define MND_API_VERSION_MINOR 13
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -983,6 +983,51 @@ mnd_root_get_display_refresh_rate(mnd_root_t *root, float *out_hz);
  */
 mnd_result_t
 mnd_root_request_display_refresh_rate(mnd_root_t *root, float hz);
+
+/*!
+ * Set the display colour gain: a per-channel multiplier the compositor
+ * applies to the final, linear, output colour of the headset display (before
+ * sRGB encoding, clamped to [0, 1]), a white point / colour temperature tint
+ * like SteamVR's hmdDisplayColorGain. (1, 1, 1) leaves the output untouched.
+ * Applies to the whole system, does not need an OpenXR session and takes
+ * effect from the next composited frame; it is not persisted across service
+ * restarts (see XRT_COMPOSITOR_COLOR_GAIN for the startup value).
+ *
+ * Supported in version 1.13 and above.
+ *
+ * @since 1.13
+ *
+ * @param root The libmonado state.
+ * @param r    Gain of the red channel, finite and in [0, 1].
+ * @param g    Gain of the green channel, finite and in [0, 1].
+ * @param b    Gain of the blue channel, finite and in [0, 1].
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if any channel is
+ *         not finite or outside [0, 1] (the gain is left unchanged),
+ *         MND_ERROR_UNSUPPORTED_OPERATION if the service's compositor can not
+ *         apply a gain, MND_ERROR_OPERATION_FAILED otherwise.
+ */
+mnd_result_t
+mnd_root_set_display_color_gain(mnd_root_t *root, float r, float g, float b);
+
+/*!
+ * Get the current display colour gain, see @ref mnd_root_set_display_color_gain.
+ *
+ * Supported in version 1.13 and above.
+ *
+ * @since 1.13
+ *
+ * @param root       The libmonado state.
+ * @param[out] out_r Gain of the red channel.
+ * @param[out] out_g Gain of the green channel.
+ * @param[out] out_b Gain of the blue channel.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         service's compositor has no colour gain, MND_ERROR_OPERATION_FAILED
+ *         otherwise.
+ */
+mnd_result_t
+mnd_root_get_display_color_gain(mnd_root_t *root, float *out_r, float *out_g, float *out_b);
 
 #ifdef __cplusplus
 }

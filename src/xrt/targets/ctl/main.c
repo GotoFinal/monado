@@ -48,6 +48,9 @@ typedef enum op_mode
 	MODE_GET_FPS_DIVISOR,
 	MODE_SET_FPS_DIVISOR,
 	MODE_FPS_DIVISOR_CLIENT,
+	MODE_GET_COLOR_GAIN,
+	MODE_SET_COLOR_GAIN,
+	MODE_SET_COLOR_TEMP,
 } op_mode_t;
 
 
@@ -157,6 +160,14 @@ get_mode(struct ipc_connection *ipc_c)
 		  full_device_info.list.devices[i].id, //
 		  full_device_info.info[i].name,       //
 		  full_device_info.info[i].str);       //
+	}
+
+	// Not every compositor has a colour gain, only show it if there is one.
+	struct xrt_colour_rgb_f32 gain = {0};
+	r = ipc_call_system_get_display_color_gain(ipc_c, &gain);
+	if (r == XRT_SUCCESS) {
+		P("\nDisplay:\n");
+		P("\tcolor gain: %.4f,%.4f,%.4f\n", gain.r, gain.g, gain.b);
 	}
 
 	return 0;
@@ -583,6 +594,143 @@ fps_divisor_client(struct ipc_connection *ipc_c, int client_id, const char *valu
 	return 0;
 }
 
+/*!
+ * Parse "r,g,b", returns false if @p str isn't exactly three numbers
+ * separated by commas.
+ */
+static bool
+parse_color_gain(const char *str, struct xrt_colour_rgb_f32 *out_gain)
+{
+	if (str == NULL) {
+		return false;
+	}
+
+	float values[3];
+	const char *ptr = str;
+	for (int i = 0; i < 3; i++) {
+		char *end = NULL;
+		values[i] = strtof(ptr, &end);
+		if (end == ptr || (i < 2 ? *end != ',' : *end != '\0')) {
+			return false;
+		}
+		ptr = end + 1;
+	}
+
+	*out_gain = (struct xrt_colour_rgb_f32){values[0], values[1], values[2]};
+	return true;
+}
+
+/*!
+ * Colour temperature in Kelvin to an RGB gain, Tanner Helland's
+ * approximation as used by OyasumiVR. Clamped to 1000-10000 K, 6600 K gives
+ * exactly (1, 1, 1).
+ */
+static struct xrt_colour_rgb_f32
+kelvin_to_color_gain(double kelvin)
+{
+	if (kelvin < 1000.0) {
+		kelvin = 1000.0;
+	} else if (kelvin > 10000.0) {
+		kelvin = 10000.0;
+	}
+
+	double t = kelvin / 100.0;
+	double r, g, b;
+
+	if (t <= 66.0) {
+		r = 255.0;
+		g = 99.4708025861 * log(t) - 161.1195681661;
+	} else {
+		r = 329.698727446 * pow(t - 60.0, -0.1332047592);
+		g = 288.1221695283 * pow(t - 60.0, -0.0755148492);
+	}
+
+	if (t >= 66.0) {
+		b = 255.0;
+	} else if (t <= 19.0) {
+		b = 0.0;
+	} else {
+		b = 138.5177312231 * log(t - 10.0) - 305.0447927307;
+	}
+
+	r = r < 0.0 ? 0.0 : (r > 255.0 ? 255.0 : r);
+	g = g < 0.0 ? 0.0 : (g > 255.0 ? 255.0 : g);
+	b = b < 0.0 ? 0.0 : (b > 255.0 ? 255.0 : b);
+
+	return (struct xrt_colour_rgb_f32){(float)(r / 255.0), (float)(g / 255.0), (float)(b / 255.0)};
+}
+
+static int
+set_color_gain_value(struct ipc_connection *ipc_c, const struct xrt_colour_rgb_f32 *gain)
+{
+	xrt_result_t r = ipc_call_system_set_display_color_gain(ipc_c, gain);
+	switch (r) {
+	case XRT_SUCCESS: break;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Color gain %g,%g,%g is out of range, each channel must be in 0-1.\n", gain->r, gain->g, gain->b);
+		return 1;
+	case XRT_ERROR_NOT_IMPLEMENTED: PE("The compositor can not apply a display color gain.\n"); return 1;
+	default: PE("Failed to set the display color gain (%d).\n", r); return 1;
+	}
+
+	struct xrt_colour_rgb_f32 current = {0};
+	r = ipc_call_system_get_display_color_gain(ipc_c, &current);
+	if (r != XRT_SUCCESS) {
+		PE("Set, but failed to read back the display color gain (%d).\n", r);
+		return 1;
+	}
+
+	P("Display color gain set to %.4f,%.4f,%.4f\n", current.r, current.g, current.b);
+
+	return 0;
+}
+
+int
+get_color_gain(struct ipc_connection *ipc_c)
+{
+	struct xrt_colour_rgb_f32 gain = {0};
+	xrt_result_t r = ipc_call_system_get_display_color_gain(ipc_c, &gain);
+	if (r == XRT_ERROR_NOT_IMPLEMENTED) {
+		PE("The compositor has no display color gain.\n");
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get the display color gain (%d).\n", r);
+		return 1;
+	}
+
+	P("%.4f,%.4f,%.4f\n", gain.r, gain.g, gain.b);
+
+	return 0;
+}
+
+int
+set_color_gain(struct ipc_connection *ipc_c, const char *value)
+{
+	struct xrt_colour_rgb_f32 gain;
+	if (!parse_color_gain(value, &gain)) {
+		PE("--color-gain takes R,G,B (each 0-1, 1,1,1 = no tint), got '%s'.\n", value ? value : "");
+		return 1;
+	}
+
+	return set_color_gain_value(ipc_c, &gain);
+}
+
+int
+set_color_temp(struct ipc_connection *ipc_c, const char *value)
+{
+	float kelvin = 0.0f;
+	if (!parse_float(value, &kelvin) || !isfinite(kelvin)) {
+		PE("--color-temp takes a temperature in Kelvin (1000-10000, 6600 = no tint), got '%s'.\n",
+		   value ? value : "");
+		return 1;
+	}
+
+	struct xrt_colour_rgb_f32 gain = kelvin_to_color_gain(kelvin);
+
+	return set_color_gain_value(ipc_c, &gain);
+}
+
 int
 list_refresh_rates(struct ipc_connection *ipc_c)
 {
@@ -674,6 +822,9 @@ enum LongOptions
 	OPTION_GET_FPS_DIVISOR,
 	OPTION_SET_FPS_DIVISOR,
 	OPTION_FPS_DIVISOR_CLIENT,
+	OPTION_GET_COLOR_GAIN,
+	OPTION_COLOR_GAIN,
+	OPTION_COLOR_TEMP,
 };
 
 int
@@ -707,6 +858,9 @@ main(int argc, char *argv[])
 	    {"get-fps-divisor", no_argument, NULL, OPTION_GET_FPS_DIVISOR},
 	    {"set-fps-divisor", required_argument, NULL, OPTION_SET_FPS_DIVISOR},
 	    {"fps-divisor-client", required_argument, NULL, OPTION_FPS_DIVISOR_CLIENT},
+	    {"get-color-gain", no_argument, NULL, OPTION_GET_COLOR_GAIN},
+	    {"color-gain", required_argument, NULL, OPTION_COLOR_GAIN},
+	    {"color-temp", required_argument, NULL, OPTION_COLOR_TEMP},
 	    {NULL, 0, NULL, 0},
 	};
 
@@ -783,6 +937,17 @@ main(int argc, char *argv[])
 			op_mode = MODE_FPS_DIVISOR_CLIENT;
 			break;
 		}
+		case OPTION_GET_COLOR_GAIN: op_mode = MODE_GET_COLOR_GAIN; break;
+		case OPTION_COLOR_GAIN: {
+			value = optarg;
+			op_mode = MODE_SET_COLOR_GAIN;
+			break;
+		}
+		case OPTION_COLOR_TEMP: {
+			value = optarg;
+			op_mode = MODE_SET_COLOR_TEMP;
+			break;
+		}
 		case OPTION_LIST_REFRESH_RATES: op_mode = MODE_LIST_REFRESH_RATES; break;
 		case OPTION_GET_REFRESH_RATE: op_mode = MODE_GET_REFRESH_RATE; break;
 		case OPTION_SET_REFRESH_RATE: {
@@ -821,6 +986,11 @@ main(int argc, char *argv[])
 				PE("    --set-fps-divisor <N>: Set the default frame divisor for all clients (1-4)\n");
 				PE("    --fps-divisor-client <id> <N>: Set the frame divisor of one client "
 				   "(0: follow the default)\n");
+				PE("    --get-color-gain: Print the display color gain (R,G,B)\n");
+				PE("    --color-gain <R,G,B>: Set the display color gain, a white point tint "
+				   "(each 0-1, 1,1,1 = none)\n");
+				PE("    --color-temp <kelvin>: Set the display color gain from a color temperature "
+				   "(1000-10000, 6600 = none)\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -876,6 +1046,9 @@ main(int argc, char *argv[])
 	case MODE_GET_FPS_DIVISOR: exit(get_fps_divisor(&ipc_c)); break;
 	case MODE_SET_FPS_DIVISOR: exit(set_fps_divisor(&ipc_c, value)); break;
 	case MODE_FPS_DIVISOR_CLIENT: exit(fps_divisor_client(&ipc_c, s_val, value)); break;
+	case MODE_GET_COLOR_GAIN: exit(get_color_gain(&ipc_c)); break;
+	case MODE_SET_COLOR_GAIN: exit(set_color_gain(&ipc_c, value)); break;
+	case MODE_SET_COLOR_TEMP: exit(set_color_temp(&ipc_c, value)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}
 

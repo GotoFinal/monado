@@ -458,7 +458,8 @@ crc_distortion_after_squash(struct render_compute *render, const struct comp_ren
 		    d->target.cs.image,                //
 		    d->target.cs.storage_view,         // target_image_view
 		    d->target.cs.final_layout,         // target_final_layout
-		    target_viewport_datas);            // views
+		    target_viewport_datas,             // views
+		    &d->color_gain);                   // color_gain
 	} else {
 		render_compute_projection_scanout_compensation( //
 		    render,                                     //
@@ -471,7 +472,8 @@ crc_distortion_after_squash(struct render_compute *render, const struct comp_ren
 		    d->target.cs.image,                         //
 		    d->target.cs.storage_view,                  // target_image_view
 		    d->target.cs.final_layout,                  // target_final_layout
-		    target_viewport_datas);                     // views
+		    target_viewport_datas,                      // views
+		    &d->color_gain);                            // color_gain
 	}
 }
 
@@ -550,7 +552,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		    d->target.cs.image,                //
 		    d->target.cs.storage_view,         //
 		    d->target.cs.final_layout,         //
-		    target_viewport_datas);            //
+		    target_viewport_datas,             //
+		    &d->color_gain);                   // color_gain
 	} else {
 		render_compute_projection_timewarp( //
 		    render,                         //
@@ -564,7 +567,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		    d->target.cs.image,             //
 		    d->target.cs.storage_view,      //
 		    d->target.cs.final_layout,      //
-		    target_viewport_datas);         //
+		    target_viewport_datas,          //
+		    &d->color_gain);                // color_gain
 	}
 }
 

@@ -175,5 +175,17 @@
 		"in": [
 			{"name": "display_refresh_rate_hz", "type": "float"}
 		]
+	},
+
+	"system_get_display_color_gain": {
+		"out": [
+			{"name": "gain", "type": "struct xrt_colour_rgb_f32"}
+		]
+	},
+
+	"system_set_display_color_gain": {
+		"in": [
+			{"name": "gain", "type": "struct xrt_colour_rgb_f32"}
+		]
 	}
 }

@@ -24,6 +24,7 @@
 
 
 #include <stdio.h>
+#include <stddef.h>
 
 
 /*
@@ -72,6 +73,19 @@ create_gfx_ubo_and_src_descriptor_set_layout(struct vk_bundle *vk,
 
 	return VK_SUCCESS;
 }
+
+
+/*
+ *
+ * UBO layout checks, the colour gain is the last vec4 of the std140 blocks in
+ * mesh.vert/mesh.frag and distortion.comp.
+ *
+ */
+
+static_assert(sizeof(struct render_color_gain_data) == 16, "Must be a vec4");
+static_assert(offsetof(struct render_gfx_mesh_ubo_data, color_gain) == 176, "Must match mesh.vert/frag");
+static_assert(offsetof(struct render_compute_distortion_ubo_data, color_gain) == 352 || XRT_MAX_VIEWS != 2,
+              "Must match distortion.comp");
 
 
 /*

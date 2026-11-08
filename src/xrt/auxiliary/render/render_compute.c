@@ -287,6 +287,7 @@ dispatch_project_pipeline(struct render_compute *render,
                           VkImageView target_image_view,
                           VkImageLayout target_final_layout,
                           const struct render_viewport_data views[XRT_MAX_VIEWS],
+                          const struct xrt_colour_rgb_f32 *color_gain,
                           VkPipeline pipeline)
 {
 	struct vk_bundle *vk = vk_from_render(render);
@@ -303,6 +304,7 @@ dispatch_project_pipeline(struct render_compute *render,
 		data->views[i] = views[i];
 		data->post_transforms[i] = src_norm_rects[i];
 	}
+	render_calc_color_gain_data(color_gain, &data->color_gain);
 
 
 	/*
@@ -586,7 +588,8 @@ render_compute_projection_timewarp(struct render_compute *render,
                                    VkImage target_image,
                                    VkImageView target_image_view,
                                    VkImageLayout target_final_layout,
-                                   const struct render_viewport_data views[XRT_MAX_VIEWS])
+                                   const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                   const struct xrt_colour_rgb_f32 *color_gain)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
@@ -623,7 +626,7 @@ render_compute_projection_timewarp(struct render_compute *render,
 	}
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_norm_rects, target_image,
-	                          target_image_view, target_final_layout, views,
+	                          target_image_view, target_final_layout, views, color_gain,
 	                          r->compute.distortion.timewarp_pipeline);
 }
 
@@ -644,7 +647,8 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
                                                VkImage target_image,
                                                VkImageView target_image_view,
                                                VkImageLayout target_final_layout,
-                                               const struct render_viewport_data views[XRT_MAX_VIEWS])
+                                               const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                               const struct xrt_colour_rgb_f32 *color_gain)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
@@ -677,7 +681,7 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
 	}
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
-	                          target_final_layout, views, r->compute.distortion.timewarp_pipeline);
+	                          target_final_layout, views, color_gain, r->compute.distortion.timewarp_pipeline);
 }
 
 void
@@ -688,13 +692,14 @@ render_compute_projection_no_timewarp(struct render_compute *render,
                                       VkImage target_image,
                                       VkImageView target_image_view,
                                       VkImageLayout target_final_layout,
-                                      const struct render_viewport_data views[XRT_MAX_VIEWS])
+                                      const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                      const struct xrt_colour_rgb_f32 *color_gain)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
-	                          target_final_layout, views, r->compute.distortion.pipeline);
+	                          target_final_layout, views, color_gain, r->compute.distortion.pipeline);
 }
 
 void

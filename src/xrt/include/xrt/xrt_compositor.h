@@ -1433,6 +1433,38 @@ struct xrt_compositor
 	                                          struct xrt_vec2 *bounds);
 
 	/*!
+	 * @name Function pointers for the display colour gain, optional.
+	 * @{
+	 */
+
+	/*!
+	 * Optional: set the per-channel gain the final output colour is
+	 * multiplied with (in linear space, before any sRGB encoding) when it
+	 * is written to the display, a white point / colour temperature tint.
+	 * A gain of (1, 1, 1) leaves the output untouched. Must be safe to
+	 * call from any thread, takes effect from the next composited frame.
+	 *
+	 * Only implemented by native compositors that drive a display.
+	 *
+	 * @param xc   Self pointer
+	 * @param gain Gain for each channel, each finite and in [0, 1].
+	 *
+	 * @return XRT_SUCCESS, or XRT_ERROR_INVALID_ARGUMENT if any channel is
+	 *         not finite or outside [0, 1] (the gain is left unchanged).
+	 */
+	xrt_result_t (*set_display_color_gain)(struct xrt_compositor *xc, const struct xrt_colour_rgb_f32 *gain);
+
+	/*!
+	 * Optional: get the current display colour gain, see
+	 * @ref xrt_compositor::set_display_color_gain. Must be safe to call
+	 * from any thread.
+	 *
+	 * @param xc           Self pointer
+	 * @param[out] out_gain The current gain.
+	 */
+	xrt_result_t (*get_display_color_gain)(struct xrt_compositor *xc, struct xrt_colour_rgb_f32 *out_gain);
+
+	/*!
 	 * Optional: how much memory the compositor's GPU has and how much of
 	 * it is still free. Must be safe to call from any thread.
 	 *
@@ -1443,6 +1475,8 @@ struct xrt_compositor
 	 *         not tell (no VK_EXT_memory_budget).
 	 */
 	xrt_result_t (*get_gpu_memory_info)(struct xrt_compositor *xc, struct xrt_gpu_memory_info *out_info);
+
+	/*! @} */
 
 	/*!
 	 * Teardown the compositor.
@@ -1945,6 +1979,42 @@ xrt_comp_get_reference_bounds_rect(struct xrt_compositor *xc,
 	}
 
 	return xc->get_reference_bounds_rect(xc, reference_space_type, bounds);
+}
+
+/*!
+ * @copydoc xrt_compositor::set_display_color_gain
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the compositor does not implement it.
+ *
+ * @public @memberof xrt_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_comp_set_display_color_gain(struct xrt_compositor *xc, const struct xrt_colour_rgb_f32 *gain)
+{
+	if (xc->set_display_color_gain == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xc->set_display_color_gain(xc, gain);
+}
+
+/*!
+ * @copydoc xrt_compositor::get_display_color_gain
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the compositor does not implement it.
+ *
+ * @public @memberof xrt_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_comp_get_display_color_gain(struct xrt_compositor *xc, struct xrt_colour_rgb_f32 *out_gain)
+{
+	if (xc->get_display_color_gain == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xc->get_display_color_gain(xc, out_gain);
 }
 
 /*!
@@ -2566,6 +2636,24 @@ struct xrt_system_compositor
 	xrt_result_t (*request_display_refresh_rate)(struct xrt_system_compositor *xsc, float display_refresh_rate_hz);
 
 	/*!
+	 * Optional: set the display colour gain for the whole system (not
+	 * tied to a session), see @ref xrt_compositor::set_display_color_gain.
+	 * Safe to call from any thread, takes effect from the next frame.
+	 *
+	 * @return XRT_SUCCESS, XRT_ERROR_INVALID_ARGUMENT if any channel is
+	 *         not finite or outside [0, 1], XRT_ERROR_NOT_IMPLEMENTED if
+	 *         the native compositor can not apply a gain.
+	 */
+	xrt_result_t (*set_display_color_gain)(struct xrt_system_compositor *xsc,
+	                                       const struct xrt_colour_rgb_f32 *gain);
+
+	/*!
+	 * Optional: get the current display colour gain of the system, see
+	 * @ref xrt_compositor::get_display_color_gain.
+	 */
+	xrt_result_t (*get_display_color_gain)(struct xrt_system_compositor *xsc, struct xrt_colour_rgb_f32 *out_gain);
+
+	/*!
 	 * Optional: memory of the GPU the system composites on, see
 	 * @ref xrt_compositor::get_gpu_memory_info. Safe to call from any
 	 * thread.
@@ -2807,6 +2895,42 @@ xrt_syscomp_request_display_refresh_rate(struct xrt_system_compositor *xsc, floa
 	}
 
 	return xsc->request_display_refresh_rate(xsc, display_refresh_rate_hz);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::set_display_color_gain
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_set_display_color_gain(struct xrt_system_compositor *xsc, const struct xrt_colour_rgb_f32 *gain)
+{
+	if (xsc->set_display_color_gain == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->set_display_color_gain(xsc, gain);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::get_display_color_gain
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_get_display_color_gain(struct xrt_system_compositor *xsc, struct xrt_colour_rgb_f32 *out_gain)
+{
+	if (xsc->get_display_color_gain == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->get_display_color_gain(xsc, out_gain);
 }
 
 /*!

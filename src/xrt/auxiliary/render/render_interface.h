@@ -166,6 +166,35 @@ render_calc_time_warp_matrix(const struct xrt_pose *src_pose,
 void
 render_calc_uv_to_tangent_lengths_rect(const struct xrt_fov *fov, struct xrt_normalized_rect *out_rect);
 
+/*!
+ * Final output colour gain as laid out at the end of the distortion UBOs
+ * (a std140 vec4), the distortion shaders multiply the linear output colour
+ * with it before any sRGB encoding and clamp the result to [0, 1].
+ */
+struct render_color_gain_data
+{
+	float r;
+	float g;
+	float b;
+
+	/*!
+	 * Non-zero if the gain should be applied. Zero for a unity gain, the
+	 * shaders then skip the multiply and clamp completely, so the output
+	 * is bit identical to not having a gain at all.
+	 */
+	float enabled;
+};
+
+/*!
+ * Fill out @ref render_color_gain_data from a gain, a NULL gain or a gain of
+ * exactly (1, 1, 1) disables it.
+ *
+ * param      gain     Gain for each channel, may be NULL.
+ * param[out] out_data UBO data to fill out.
+ */
+void
+render_calc_color_gain_data(const struct xrt_colour_rgb_f32 *gain, struct render_color_gain_data *out_data);
+
 
 /*
  *
@@ -886,6 +915,9 @@ struct render_gfx_mesh_ubo_data
 	struct xrt_normalized_rect pre_transform;
 	struct xrt_matrix_4x4 transform_scanout_begin;
 	struct xrt_matrix_4x4 transform_scanout_end;
+
+	//! Final output colour gain, used by the fragment shader.
+	struct render_color_gain_data color_gain;
 };
 
 /*!
@@ -1364,6 +1396,9 @@ struct render_compute_distortion_ubo_data
 	struct xrt_normalized_rect post_transforms[XRT_MAX_VIEWS];
 	struct xrt_matrix_4x4 transform_timewarp_scanout_begin[XRT_MAX_VIEWS];
 	struct xrt_matrix_4x4 transform_timewarp_scanout_end[XRT_MAX_VIEWS];
+
+	//! Final output colour gain, not used by the clear shader.
+	struct render_color_gain_data color_gain;
 };
 
 /*!
@@ -1424,6 +1459,10 @@ render_compute_layers(struct render_compute *render,
                       bool timewarp);
 
 /*!
+ * The @p color_gain argument of the projection (distortion) functions below is
+ * the final output colour gain, see @ref render_color_gain_data, it may be NULL
+ * for no gain.
+ *
  * @public @memberof render_compute
  */
 void
@@ -1438,7 +1477,8 @@ render_compute_projection_timewarp(struct render_compute *render,
                                    VkImage target_image,
                                    VkImageView target_image_view,
                                    VkImageLayout target_final_layout,
-                                   const struct render_viewport_data views[XRT_MAX_VIEWS]);
+                                   const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                   const struct xrt_colour_rgb_f32 *color_gain);
 
 /*!
  * @public @memberof render_compute
@@ -1454,7 +1494,8 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
                                                VkImage target_image,
                                                VkImageView target_image_view,
                                                VkImageLayout target_final_layout,
-                                               const struct render_viewport_data views[XRT_MAX_VIEWS]);
+                                               const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                               const struct xrt_colour_rgb_f32 *color_gain);
 
 /*!
  * @public @memberof render_compute
@@ -1467,7 +1508,8 @@ render_compute_projection_no_timewarp(struct render_compute *render,
                                       VkImage target_image,
                                       VkImageView target_image_view,
                                       VkImageLayout target_final_layout,
-                                      const struct render_viewport_data views[XRT_MAX_VIEWS]);
+                                      const struct render_viewport_data views[XRT_MAX_VIEWS],
+                                      const struct xrt_colour_rgb_f32 *color_gain);
 
 /*!
  * @public @memberof render_compute
