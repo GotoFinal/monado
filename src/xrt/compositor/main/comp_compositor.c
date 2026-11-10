@@ -282,6 +282,208 @@ compositor_discard_frame(struct xrt_compositor *xc, int64_t frame_id)
 	return XRT_SUCCESS;
 }
 
+
+/*
+ *
+ * Stall watchdog.
+ *
+ */
+
+//! A blocking call is reported by the watchdog once it has taken this long.
+#define STALL_FIRST_REPORT_NS (2 * U_TIME_1S_IN_NS)
+
+//! How often the watchdog looks.
+#define STALL_POLL_NS (250 * U_TIME_1MS_IN_NS)
+
+void
+comp_compositor_blocking_begin(struct comp_compositor *c, const char *what)
+{
+	if (!c->stall.started) {
+		return;
+	}
+
+	int64_t now_ns = os_monotonic_get_ns();
+
+	os_thread_helper_lock(&c->stall.oth);
+	c->stall.what = what;
+	c->stall.since_ns = now_ns;
+	c->stall.next_report_ns = now_ns + STALL_FIRST_REPORT_NS;
+	os_thread_helper_unlock(&c->stall.oth);
+}
+
+void
+comp_compositor_blocking_end(struct comp_compositor *c)
+{
+	if (!c->stall.started) {
+		return;
+	}
+
+	int64_t now_ns = os_monotonic_get_ns();
+
+	os_thread_helper_lock(&c->stall.oth);
+	const char *what = c->stall.what;
+	int64_t since_ns = c->stall.since_ns;
+	bool reported = c->stall.next_report_ns != since_ns + STALL_FIRST_REPORT_NS;
+	c->stall.what = NULL;
+	os_thread_helper_unlock(&c->stall.oth);
+
+	if (what != NULL && reported) {
+		COMP_WARN(c, "Compositor: %s returned after %.1f s", what, time_ns_to_s(now_ns - since_ns));
+	}
+}
+
+static void *
+compositor_stall_watchdog_run(void *ptr)
+{
+	struct comp_compositor *c = (struct comp_compositor *)ptr;
+
+	os_thread_name_self("Comp Stall Watch");
+	U_TRACE_SET_THREAD_NAME("Comp Stall Watch");
+
+	os_thread_helper_lock(&c->stall.oth);
+
+	while (os_thread_helper_is_running_locked(&c->stall.oth)) {
+		int64_t now_ns = os_monotonic_get_ns();
+		const char *what = c->stall.what;
+		int64_t since_ns = c->stall.since_ns;
+		bool report = what != NULL && now_ns >= c->stall.next_report_ns;
+
+		if (report) {
+			// Then at twice the time each time, to not flood the log.
+			c->stall.next_report_ns = now_ns + (now_ns - since_ns);
+		}
+
+		os_thread_helper_unlock(&c->stall.oth);
+
+		if (report) {
+			COMP_WARN(c, "Compositor: blocked in %s for %.1f s", what, time_ns_to_s(now_ns - since_ns));
+		}
+
+		os_nanosleep(STALL_POLL_NS);
+
+		os_thread_helper_lock(&c->stall.oth);
+	}
+
+	os_thread_helper_unlock(&c->stall.oth);
+
+	return NULL;
+}
+
+static void
+compositor_stall_watchdog_start(struct comp_compositor *c)
+{
+	os_thread_helper_init(&c->stall.oth);
+
+	int ret = os_thread_helper_start(&c->stall.oth, compositor_stall_watchdog_run, c);
+	if (ret != 0) {
+		COMP_WARN(c, "Failed to start the stall watchdog thread, stalls will not be logged");
+		os_thread_helper_destroy(&c->stall.oth);
+		return;
+	}
+
+	c->stall.started = true;
+}
+
+static void
+compositor_stall_watchdog_stop(struct comp_compositor *c)
+{
+	if (!c->stall.started) {
+		return;
+	}
+
+	// Stops the thread, begin/end are no-ops from here on.
+	os_thread_helper_stop_and_wait(&c->stall.oth);
+	c->stall.started = false;
+	os_thread_helper_destroy(&c->stall.oth);
+}
+
+
+/*
+ *
+ * Display loss.
+ *
+ */
+
+//! How often to try to get a lost display back.
+#define DISPLAY_LOSS_RETRY_NS (1 * U_TIME_1S_IN_NS)
+
+static void
+compositor_update_view_configs_for_target(struct comp_compositor *c);
+
+/*!
+ * Deals with the target losing its display, a headset that is unplugged or on
+ * a bad cable: gives up the dead display and then polls for it until it can be
+ * acquired again, the service, sessions and devices carry on in the meantime
+ * (frames are paced but not shown).
+ *
+ * Must be called from the render thread between two frames, like a display
+ * mode switch this tears down and recreates the target swapchain, surface and
+ * the renderer's per-image resources.
+ */
+static void
+compositor_handle_display_loss(struct comp_compositor *c)
+{
+	struct comp_target *ct = c->target;
+
+	if (ct == NULL || c->r == NULL || ct->try_reacquire_display == NULL) {
+		return;
+	}
+
+	int64_t now_ns = os_monotonic_get_ns();
+
+	if (comp_target_is_display_lost(ct)) {
+		COMP_WARN(c, "Display lost: giving up the display of target '%s', waiting for it to return", ct->name);
+
+		// Stop the renderer from referencing the target images, waits for the GPU.
+		comp_renderer_drain_for_target_recreate(c->r);
+
+		// Destroys the swapchain and surface, releases the display.
+		comp_target_release_lost_display(ct);
+
+		c->display_loss.waiting = true;
+		c->display_loss.lost_ns = now_ns;
+		c->display_loss.next_try_ns = os_monotonic_get_ns() + DISPLAY_LOSS_RETRY_NS;
+		c->display_loss.tries = 0;
+
+		COMP_WARN(c, "Display lost: display given up after %.2f ms",
+		          time_ns_to_ms_f(os_monotonic_get_ns() - now_ns));
+		return;
+	}
+
+	if (!c->display_loss.waiting || now_ns < c->display_loss.next_try_ns) {
+		return;
+	}
+
+	c->display_loss.tries++;
+
+	if (!comp_target_try_reacquire_display(ct)) {
+		c->display_loss.next_try_ns = os_monotonic_get_ns() + DISPLAY_LOSS_RETRY_NS;
+
+		// A reminder now and then that there is no picture.
+		if (c->display_loss.tries % 30 == 0) {
+			COMP_WARN(c, "Display lost: still no display after %.0f s (%u tries)",
+			          time_ns_to_s(now_ns - c->display_loss.lost_ns), c->display_loss.tries);
+		}
+		return;
+	}
+
+	c->display_loss.waiting = false;
+
+	bool ready = comp_renderer_recreate_target_images(c->r);
+	if (ready) {
+		// The display can have come back in another mode.
+		compositor_update_view_configs_for_target(c);
+	}
+
+	if (ready) {
+		COMP_WARN(c, "Display lost: display is back after %.1f s (%u tries), presenting again",
+		          time_ns_to_s(os_monotonic_get_ns() - c->display_loss.lost_ns), c->display_loss.tries);
+	} else {
+		// The target counts these failures and reports the display lost again.
+		COMP_ERROR(c, "Display lost: got the display back but could not create the target images");
+	}
+}
+
 /*!
  * We have a fast path for single projection layer that goes directly
  * to the distortion shader, so no need to use the layer renderer.
@@ -341,6 +543,14 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 
 	// Do the drawing
 	xrt_result_t xret = comp_renderer_draw(c->r);
+
+	/*
+	 * Between frames: no frame is waited or being rendered, the point
+	 * where the target can be torn down if its display has gone away,
+	 * and where we look for it to come back.
+	 */
+	compositor_handle_display_loss(c);
+
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}
@@ -675,6 +885,9 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Can do this now.
 	u_frame_times_widget_teardown(&c->compositor_frame_times);
+
+	// Not before here, tearing down the target and Vulkan is watched too.
+	compositor_stall_watchdog_stop(c);
 
 	os_mutex_destroy(&c->view_config_lock);
 	os_mutex_destroy(&c->color_gain.mutex);
@@ -1367,6 +1580,9 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 
 	// Init the settings to default.
 	comp_settings_init(&c->settings, xdev);
+
+	// Before anything that can block in the Vulkan driver.
+	compositor_stall_watchdog_start(c);
 
 	// The display colour gain starts out at the setting, changeable at runtime.
 	c->color_gain.value = c->settings.color_gain;

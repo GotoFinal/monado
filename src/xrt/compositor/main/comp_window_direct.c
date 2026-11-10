@@ -563,6 +563,87 @@ comp_window_direct_create_surface(struct comp_target_swapchain *cts,
 	return comp_window_direct_create_surface_for_mode(cts, display, mode_index);
 }
 
+VkResult
+comp_window_direct_recreate_surface_after_loss(struct comp_target_swapchain *cts, VkDisplayKHR display)
+{
+	struct vk_bundle *vk = get_vk(cts);
+	struct comp_target *ct = &cts->base;
+	VkDisplayModePropertiesKHR *mode_properties = NULL;
+	uint32_t mode_count = 0;
+	VkResult ret;
+
+	/*
+	 * The mode handles belong to the display as it was before it went
+	 * away, get them again.
+	 */
+	comp_compositor_blocking_begin(ct->c, "enumerating display modes");
+	ret = vk_enumerate_display_mode_properties( //
+	    vk,                                     //
+	    vk->physical_device,                    //
+	    display,                                //
+	    &mode_count,                            //
+	    &mode_properties);                      //
+	comp_compositor_blocking_end(ct->c);
+	if (ret != VK_SUCCESS) {
+		COMP_DEBUG(ct->c, "vk_enumerate_display_mode_properties: %s", vk_str_result(ret));
+		return ret;
+	}
+	if (mode_count == 0) {
+		// Seen right after a hotplug, before the modes are known.
+		COMP_DEBUG(ct->c, "Direct mode: display 0x%016" PRIx64 " has no modes yet", (uint64_t)display);
+		free(mode_properties);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	if (mode_count == cts->direct_modes.mode_count) {
+		/*
+		 * The usual case, same display same modes. The array can be
+		 * read from other threads so update it in place.
+		 */
+		memcpy(cts->direct_modes.modes, mode_properties, sizeof(*mode_properties) * mode_count);
+		free(mode_properties);
+	} else {
+		COMP_WARN(ct->c, "Direct mode: display came back with %u mode(s), had %u", mode_count,
+		          cts->direct_modes.mode_count);
+
+		//! @todo Not safe against concurrent readers, and the advertised refresh rates are not updated.
+		VkDisplayModePropertiesKHR *old = cts->direct_modes.modes;
+		cts->direct_modes.modes = mode_properties;
+		cts->direct_modes.mode_count = mode_count;
+		free(old);
+	}
+	cts->direct_modes.current_mode_index = -1;
+
+	// Go back to the mode that was in use, it may have been switched to at runtime.
+	int32_t mode_index = -1;
+	for (uint32_t i = 0; cts->loss.has_mode && i < cts->direct_modes.mode_count; i++) {
+		const VkDisplayModeParametersKHR *p = &cts->direct_modes.modes[i].parameters;
+		if (p->visibleRegion.width == cts->loss.mode.visibleRegion.width &&
+		    p->visibleRegion.height == cts->loss.mode.visibleRegion.height &&
+		    p->refreshRate == cts->loss.mode.refreshRate) {
+			mode_index = (int32_t)i;
+			break;
+		}
+	}
+	if (mode_index < 0) {
+		mode_index = select_startup_mode(cts);
+		COMP_WARN(ct->c, "Direct mode: the mode in use before the display was lost is gone, using mode %d",
+		          mode_index);
+	}
+
+	comp_compositor_blocking_begin(ct->c, "creating the display surface");
+	ret = comp_window_direct_create_surface_for_mode(cts, display, mode_index);
+	comp_compositor_blocking_end(ct->c);
+	if (ret != VK_SUCCESS) {
+		return ret;
+	}
+
+	// Nothing of the old pacing state applies to the new swapchain.
+	comp_target_swapchain_recreate_pacer(cts);
+
+	return VK_SUCCESS;
+}
+
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
 
 int

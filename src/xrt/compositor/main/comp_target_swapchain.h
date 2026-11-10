@@ -133,6 +133,49 @@ struct comp_target_swapchain
 	} vblank;
 
 	/*!
+	 * Detection of the display going away under a direct mode target
+	 * (headset unplugged), see @ref comp_target::is_display_lost. Only
+	 * touched by the main compositor (render) thread.
+	 */
+	struct
+	{
+		/*!
+		 * Should we watch for the display going away? Set by the
+		 * sub-classes that can get their display back. This also
+		 * bounds how long acquiring an image may block.
+		 */
+		bool detect;
+
+		//! The display is considered gone.
+		bool lost;
+
+		//! Image acquires in a row that timed out.
+		uint32_t acquire_timeouts;
+
+		//! Failed swapchain creations, acquires and presents since the last good present.
+		uint32_t failures;
+
+		//! Since when waiting for presents to complete has only failed, 0 if it hasn't.
+		int64_t present_wait_bad_since_ns;
+
+		/*!
+		 * Signalled when an acquired image can be rendered to, used
+		 * in place of the present complete semaphore: we wait for
+		 * it on the CPU, with a timeout, before submitting any work
+		 * for the image. GPU work waiting on a semaphore that the
+		 * lost display never signals can not be cancelled and blocks
+		 * the queue for good.
+		 */
+		VkFence acquire_fence;
+
+		//! Has @p mode been filled in.
+		bool has_mode;
+
+		//! The mode in use when the display was given up, to return to.
+		VkDisplayModeParametersKHR mode;
+	} loss;
+
+	/*!
 	 * We print swapchain info as INFO the first time we create a
 	 * VkSWapchain, this keeps track if we have done it.
 	 */
@@ -195,6 +238,33 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
  */
 void
 comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExtent2D extent);
+
+/*!
+ * Consider the display of this target gone, see
+ * @ref comp_target::is_display_lost. Does nothing unless the sub-class has
+ * turned on @ref comp_target_swapchain::loss detection.
+ *
+ * @param reason Short description of the evidence, for the log.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_mark_display_lost(struct comp_target_swapchain *cts, const char *reason);
+
+/*!
+ * Implementation of @ref comp_target::release_lost_display for direct mode
+ * targets: stops the vblank thread, destroys the swapchain and surface and
+ * releases the @p VkDisplayKHR. Remembers the display mode in use so that it
+ * can be selected again.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_release_lost_display(struct comp_target_swapchain *cts);
 
 /*!
  * Free all managed resources on the given @ref comp_target_swapchain,

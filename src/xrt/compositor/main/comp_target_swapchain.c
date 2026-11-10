@@ -50,6 +50,22 @@ DEBUG_GET_ONCE_NUM_OPTION(preferred_at_least_image_count, "XRT_COMPOSITOR_PREFER
 DEBUG_GET_ONCE_BOOL_OPTION(use_present_wait, "XRT_COMPOSITOR_USE_PRESENT_WAIT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(use_display_timing, "XRT_COMPOSITOR_USE_DISPLAY_TIMING", true)
 
+/*!
+ * How long acquiring an image may block on a target that watches for its
+ * display going away. In direct mode the acquire waits for the previous flip,
+ * which never completes once the display is gone, so it can not be unbounded.
+ */
+#define LOSS_ACQUIRE_TIMEOUT_NS (1 * U_TIME_1S_IN_NS)
+
+//! This many image acquires timing out in a row means the display is gone.
+#define LOSS_ACQUIRE_TIMEOUT_LIMIT (2)
+
+//! This many failures without a good present in between means the display is gone.
+#define LOSS_FAILURE_LIMIT (3)
+
+//! No present completing for this long means the display is gone.
+#define LOSS_PRESENT_WAIT_NS (2 * U_TIME_1S_IN_NS)
+
 static inline struct vk_bundle *
 get_vk(struct comp_target_swapchain *cts)
 {
@@ -82,7 +98,9 @@ destroy_old(struct comp_target_swapchain *cts, VkSwapchainKHR old)
 	struct vk_bundle *vk = get_vk(cts);
 
 	if (old != VK_NULL_HANDLE) {
+		comp_compositor_blocking_begin(cts->base.c, "vkDestroySwapchainKHR");
 		vk->vkDestroySwapchainKHR(vk->device, old, NULL);
+		comp_compositor_blocking_end(cts->base.c);
 	}
 }
 
@@ -102,6 +120,81 @@ ensure_pacer(struct comp_target_swapchain *cts, bool use_display_timing_if_avail
 	} else if (cts->upc == NULL) {
 		u_pc_fake_create(cts->base.c->frame_interval_ns, now_ns, &cts->upc);
 	}
+}
+
+/*!
+ * Feed the result of creating the swapchain, acquiring an image or presenting
+ * into the display loss detection, see @ref comp_target_swapchain::loss.
+ */
+static void
+loss_note_result(struct comp_target_swapchain *cts, const char *func, VkResult ret, bool is_present)
+{
+	if (!cts->loss.detect || cts->loss.lost) {
+		return;
+	}
+
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		return;
+	}
+
+	char reason[128];
+
+	if (ret == VK_TIMEOUT || ret == VK_NOT_READY) {
+		if (++cts->loss.acquire_timeouts < LOSS_ACQUIRE_TIMEOUT_LIMIT) {
+			return;
+		}
+		snprintf(reason, sizeof(reason), "%s timed out %u times in a row", func, cts->loss.acquire_timeouts);
+	} else if (ret == VK_ERROR_SURFACE_LOST_KHR || (is_present && ret != VK_ERROR_OUT_OF_DATE_KHR)) {
+		/*
+		 * Presenting to a direct mode display has no business failing
+		 * (seen: VK_ERROR_UNKNOWN once the display's lease is revoked)
+		 * and going on is not safe, the images acquired after a failed
+		 * present never become available.
+		 */
+		snprintf(reason, sizeof(reason), "%s returned %s", func, vk_str_result(ret));
+	} else {
+		if (++cts->loss.failures < LOSS_FAILURE_LIMIT) {
+			return;
+		}
+		snprintf(reason, sizeof(reason), "%u failures without a good present, last %s from %s",
+		         cts->loss.failures, vk_str_result(ret), func);
+	}
+
+	comp_target_swapchain_mark_display_lost(cts, reason);
+}
+
+/*!
+ * Feed the result of waiting for a present to complete into the display loss
+ * detection: a single timeout is a missed frame, nothing but timeouts for a
+ * while is a display that does not show anything any more.
+ */
+static void
+loss_note_present_wait(struct comp_target_swapchain *cts, VkResult ret)
+{
+	if (!cts->loss.detect || cts->loss.lost) {
+		return;
+	}
+
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		cts->loss.present_wait_bad_since_ns = 0;
+		return;
+	}
+
+	int64_t now_ns = os_monotonic_get_ns();
+	if (cts->loss.present_wait_bad_since_ns == 0) {
+		cts->loss.present_wait_bad_since_ns = now_ns;
+	}
+
+	int64_t bad_ns = now_ns - cts->loss.present_wait_bad_since_ns;
+	if (ret != VK_ERROR_SURFACE_LOST_KHR && bad_ns < LOSS_PRESENT_WAIT_NS) {
+		return;
+	}
+
+	char reason[128];
+	snprintf(reason, sizeof(reason), "no present completed for %.1f s, last wait returned %s", time_ns_to_s(bad_ns),
+	         vk_str_result(ret));
+
+	comp_target_swapchain_mark_display_lost(cts, reason);
 }
 
 static void
@@ -673,6 +766,11 @@ target_fini_semaphores(struct comp_target_swapchain *cts)
 		vk->vkDestroySemaphore(vk->device, cts->base.semaphores.render_complete, NULL);
 		cts->base.semaphores.render_complete = VK_NULL_HANDLE;
 	}
+
+	if (cts->loss.acquire_fence != VK_NULL_HANDLE) {
+		vk->vkDestroyFence(vk->device, cts->loss.acquire_fence, NULL);
+		cts->loss.acquire_fence = VK_NULL_HANDLE;
+	}
 }
 
 static void
@@ -687,13 +785,30 @@ target_init_semaphores(struct comp_target_swapchain *cts)
 	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
 	};
 
-	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.present_complete);
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
-	}
+	if (cts->loss.detect) {
+		/*
+		 * No present complete semaphore for the renderer to wait on,
+		 * the acquire waits on a fence instead, see acquire_fence.
+		 */
+		VkFenceCreateInfo fence_info = {
+		    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+		};
 
-	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete,
-	                  "comp_target_swapchain semaphore present complete");
+		ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &cts->loss.acquire_fence);
+		if (ret != VK_SUCCESS) {
+			COMP_ERROR(cts->base.c, "vkCreateFence: %s", vk_str_result(ret));
+		}
+
+		VK_NAME_FENCE(vk, cts->loss.acquire_fence, "comp_target_swapchain fence acquire");
+	} else {
+		ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.present_complete);
+		if (ret != VK_SUCCESS) {
+			COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
+		}
+
+		VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete,
+		                  "comp_target_swapchain semaphore present complete");
+	}
 
 	cts->base.semaphores.render_complete_is_timeline = false;
 	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.render_complete);
@@ -750,6 +865,7 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vk_surface_info_fill_in: %s", vk_str_result(ret));
 		destroy_old(cts, old_swapchain_handle);
+		loss_note_result(cts, "vk_surface_info_fill_in", ret, false);
 		ensure_pacer(cts, use_display_timing_if_available);
 		return;
 	}
@@ -888,13 +1004,17 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	vk_print_swapchain_create_info(vk, &swapchain_info, print_log_level);
 
 	// Everything decided and logged, do the creation.
+	comp_compositor_blocking_begin(ct->c, "vkCreateSwapchainKHR");
 	ret = vk->vkCreateSwapchainKHR(vk->device, &swapchain_info, NULL, &cts->swapchain.handle);
+	comp_compositor_blocking_end(ct->c);
 
 	// Always destroy the old.
 	destroy_old(cts, old_swapchain_handle);
 
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "vkCreateSwapchainKHR: %s", vk_str_result(ret));
+		cts->swapchain.handle = VK_NULL_HANDLE;
+		loss_note_result(cts, "vkCreateSwapchainKHR", ret, false);
 		ensure_pacer(cts, use_display_timing_if_available);
 		return;
 	}
@@ -949,6 +1069,7 @@ error_print_and_free:
 	vk_print_surface_info(vk, &info, U_LOGGING_ERROR);
 	destroy_old(cts, old_swapchain_handle);
 	vk_surface_info_destroy(&info);
+	loss_note_result(cts, "checking the surface for the swapchain", VK_ERROR_INITIALIZATION_FAILED, false);
 	ensure_pacer(cts, use_display_timing_if_available);
 }
 
@@ -965,6 +1086,11 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	struct vk_bundle *vk = get_vk(cts);
 
+	if (cts->loss.lost) {
+		// Nothing to wait for, and the wait would not be short.
+		return VK_ERROR_SURFACE_LOST_KHR;
+	}
+
 	if (!comp_target_swapchain_has_images(ct)) {
 		//! @todo what error to return here?
 		return VK_ERROR_INITIALIZATION_FAILED;
@@ -979,13 +1105,61 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 	}
 #endif
 
+	/*
+	 * In direct mode this waits for the flip of the image presented
+	 * before, which never happens once the display is gone: an unbounded
+	 * wait would hang the compositor for good.
+	 */
+	uint64_t timeout_ns = cts->loss.detect ? LOSS_ACQUIRE_TIMEOUT_NS : UINT64_MAX;
+
+	comp_compositor_blocking_begin(ct->c, "vkAcquireNextImageKHR");
 	VkResult ret = vk->vkAcquireNextImageKHR(  //
 	    vk->device,                            // device
 	    cts->swapchain.handle,                 // swapchain
-	    UINT64_MAX,                            // timeout
+	    timeout_ns,                            // timeout
 	    cts->base.semaphores.present_complete, // semaphore
-	    VK_NULL_HANDLE,                        // fence
+	    cts->loss.acquire_fence,               // fence
 	    out_index);                            // pImageIndex
+	comp_compositor_blocking_end(ct->c);
+
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		cts->loss.acquire_timeouts = 0;
+	} else {
+		loss_note_result(cts, "vkAcquireNextImageKHR", ret, false);
+	}
+
+	if ((ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) && cts->loss.acquire_fence != VK_NULL_HANDLE) {
+		/*
+		 * Wait here for the image to become available, instead of
+		 * the GPU doing it with a semaphore. Bounded, see acquire_fence.
+		 */
+		comp_compositor_blocking_begin(ct->c, "vkWaitForFences (acquired image)");
+		VkResult wret = vk->vkWaitForFences(vk->device, 1, &cts->loss.acquire_fence, VK_TRUE, timeout_ns);
+		comp_compositor_blocking_end(ct->c);
+
+		if (wret != VK_SUCCESS) {
+			/*
+			 * The fence is still pending so we can not acquire
+			 * again, and an image that isn't released within this
+			 * time is not coming.
+			 */
+			char reason[128];
+			snprintf(reason, sizeof(reason), "acquired image %u did not become available: %s after %.1f s",
+			         *out_index, vk_str_result(wret), time_ns_to_s(timeout_ns));
+			comp_target_swapchain_mark_display_lost(cts, reason);
+
+			return VK_ERROR_SURFACE_LOST_KHR;
+		}
+
+		vk->vkResetFences(vk->device, 1, &cts->loss.acquire_fence);
+	}
+
+	if (ret == VK_TIMEOUT || ret == VK_NOT_READY) {
+		COMP_WARN(ct->c, "vkAcquireNextImageKHR: %s after %.1f s, no image to render to", vk_str_result(ret),
+		          time_ns_to_s(timeout_ns));
+		return ret;
+	}
+
 	VK_CHK_AND_RET(ret, "vkAcquireNextImageKHR");
 
 #ifdef VK_KHR_shared_presentable_image
@@ -1077,9 +1251,17 @@ comp_target_swapchain_present(struct comp_target *ct,
 
 
 	// Need to take the queue lock for present.
+	comp_compositor_blocking_begin(ct->c, "vkQueuePresentKHR");
 	vk_queue_lock(present_queue);
 	VkResult ret = vk->vkQueuePresentKHR(present_queue->queue, &present_info);
 	vk_queue_unlock(present_queue);
+	comp_compositor_blocking_end(ct->c);
+
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		cts->loss.failures = 0;
+	} else {
+		loss_note_result(cts, "vkQueuePresentKHR", ret, true);
+	}
 
 
 #ifdef VK_EXT_display_control
@@ -1111,7 +1293,13 @@ comp_target_swapchain_wait_for_present(struct comp_target *ct, time_duration_ns 
 		    .timeout = timeout_ns,
 		};
 
-		return vk->vkWaitForPresent2KHR(vk->device, cts->swapchain.handle, &info2);
+		comp_compositor_blocking_begin(ct->c, "vkWaitForPresent2KHR");
+		VkResult ret2 = vk->vkWaitForPresent2KHR(vk->device, cts->swapchain.handle, &info2);
+		comp_compositor_blocking_end(ct->c);
+
+		loss_note_present_wait(cts, ret2);
+
+		return ret2;
 	}
 
 #endif
@@ -1122,7 +1310,14 @@ comp_target_swapchain_wait_for_present(struct comp_target *ct, time_duration_ns 
 	}
 
 	// @note current frame ID is incremented by 1 to match the ID given to Vulkan, see comp_target_swapchain_present
-	return vk->vkWaitForPresentKHR(vk->device, cts->swapchain.handle, (uint64_t)cts->current_frame_id, timeout_ns);
+	comp_compositor_blocking_begin(ct->c, "vkWaitForPresentKHR");
+	VkResult ret =
+	    vk->vkWaitForPresentKHR(vk->device, cts->swapchain.handle, (uint64_t)cts->current_frame_id, timeout_ns);
+	comp_compositor_blocking_end(ct->c);
+
+	loss_note_present_wait(cts, ret);
+
+	return ret;
 #else
 	return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
@@ -1290,25 +1485,31 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 	// Thread if it has been started must be stopped first.
 	if (cts->vblank.thread_running) {
 		// Destroy also stops the thread.
+		comp_compositor_blocking_begin(cts->base.c, "stopping the vblank thread");
 		os_thread_helper_destroy(&cts->vblank.event_thread);
+		comp_compositor_blocking_end(cts->base.c);
 		cts->vblank.thread_running = false;
 	}
 
 	destroy_image_views(cts);
 
 	if (cts->swapchain.handle != VK_NULL_HANDLE) {
+		comp_compositor_blocking_begin(cts->base.c, "vkDestroySwapchainKHR");
 		vk->vkDestroySwapchainKHR( //
 		    vk->device,            // device
 		    cts->swapchain.handle, // swapchain
 		    NULL);                 //
+		comp_compositor_blocking_end(cts->base.c);
 		cts->swapchain.handle = VK_NULL_HANDLE;
 	}
 
 	if (cts->surface.handle != VK_NULL_HANDLE) {
+		comp_compositor_blocking_begin(cts->base.c, "vkDestroySurfaceKHR");
 		vk->vkDestroySurfaceKHR( //
 		    vk->instance,        // instance
 		    cts->surface.handle, // surface
 		    NULL);               //
+		comp_compositor_blocking_end(cts->base.c);
 		cts->surface.handle = VK_NULL_HANDLE;
 	}
 
@@ -1331,18 +1532,22 @@ comp_target_swapchain_destroy_images_and_surface(struct comp_target_swapchain *c
 	cts->base.image_count = 0;
 
 	if (cts->swapchain.handle != VK_NULL_HANDLE) {
+		comp_compositor_blocking_begin(cts->base.c, "vkDestroySwapchainKHR");
 		vk->vkDestroySwapchainKHR( //
 		    vk->device,            // device
 		    cts->swapchain.handle, // swapchain
 		    NULL);                 //
+		comp_compositor_blocking_end(cts->base.c);
 		cts->swapchain.handle = VK_NULL_HANDLE;
 	}
 
 	if (cts->surface.handle != VK_NULL_HANDLE) {
+		comp_compositor_blocking_begin(cts->base.c, "vkDestroySurfaceKHR");
 		vk->vkDestroySurfaceKHR( //
 		    vk->instance,        // instance
 		    cts->surface.handle, // surface
 		    NULL);               //
+		comp_compositor_blocking_end(cts->base.c);
 		cts->surface.handle = VK_NULL_HANDLE;
 	}
 
@@ -1350,6 +1555,79 @@ comp_target_swapchain_destroy_images_and_surface(struct comp_target_swapchain *c
 	cts->shared_present_acquired = false;
 #endif
 	cts->direct_modes.current_mode_index = -1;
+}
+
+void
+comp_target_swapchain_mark_display_lost(struct comp_target_swapchain *cts, const char *reason)
+{
+	if (!cts->loss.detect || cts->loss.lost) {
+		return;
+	}
+
+	COMP_WARN(cts->base.c, "Target '%s': display lost (%s)", cts->base.name, reason);
+
+	cts->loss.lost = true;
+}
+
+static bool
+comp_target_swapchain_is_display_lost(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	return cts->loss.lost;
+}
+
+void
+comp_target_swapchain_release_lost_display(struct comp_target_swapchain *cts)
+{
+	struct vk_bundle *vk = get_vk(cts);
+	struct comp_compositor *c = cts->base.c;
+
+	// So that the same mode can be selected when the display is back.
+	int32_t index = cts->direct_modes.current_mode_index;
+	if (index >= 0 && (uint32_t)index < cts->direct_modes.mode_count) {
+		cts->loss.mode = cts->direct_modes.modes[index].parameters;
+		cts->loss.has_mode = true;
+	}
+
+	/*
+	 * The vblank thread waits on events of the display, it is started
+	 * again when images are created on the new surface.
+	 */
+	if (cts->vblank.thread_running) {
+		comp_compositor_blocking_begin(c, "stopping the vblank thread");
+		os_thread_helper_stop_and_wait(&cts->vblank.event_thread);
+		comp_compositor_blocking_end(c);
+
+		cts->vblank.thread_running = false;
+		cts->vblank.should_wait = false;
+		cts->vblank.event_active = false;
+		cts->vblank.last_vblank_ns = 0;
+	}
+
+	// Also resets the current mode index.
+	comp_target_swapchain_destroy_images_and_surface(cts);
+
+	// The acquire fence can be pending for good, only now can it be destroyed.
+	target_fini_semaphores(cts);
+
+#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+	if (cts->display != VK_NULL_HANDLE && vk->vkReleaseDisplayEXT != NULL) {
+		comp_compositor_blocking_begin(c, "vkReleaseDisplayEXT");
+		VkResult ret = vk->vkReleaseDisplayEXT(vk->physical_device, cts->display);
+		comp_compositor_blocking_end(c);
+
+		COMP_INFO(c, "Target '%s': released the lost display 0x%016" PRIx64 " (%s)", cts->base.name,
+		          (uint64_t)cts->display, vk_str_result(ret));
+	}
+#endif
+
+	// Set again by the sub-class when it has the display back.
+	cts->display = VK_NULL_HANDLE;
+
+	cts->loss.lost = false;
+	cts->loss.acquire_timeouts = 0;
+	cts->loss.failures = 0;
+	cts->loss.present_wait_bad_since_ns = 0;
 }
 
 void
@@ -1401,6 +1679,7 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
 	cts->base.update_timings = comp_target_swapchain_update_timings;
 	cts->base.info_gpu = comp_target_swapchain_info_gpu;
 	cts->base.queue_supports_present = comp_target_swapchain_queue_supports_present;
+	cts->base.is_display_lost = comp_target_swapchain_is_display_lost;
 
 	cts->direct_modes.current_mode_index = -1;
 

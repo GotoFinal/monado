@@ -46,6 +46,9 @@ struct comp_window_direct_nvidia
 	Display *dpy;
 	struct comp_window_direct_nvidia_display *displays;
 	uint16_t display_count;
+
+	//! Has it been logged why the lost display could not be acquired again.
+	bool logged_reacquire_failure;
 };
 
 
@@ -66,6 +69,12 @@ comp_window_direct_nvidia_current_display(struct comp_window_direct_nvidia *w);
 
 static bool
 comp_window_direct_nvidia_init_swapchain(struct comp_target *ct, uint32_t width, uint32_t height);
+
+static void
+comp_window_direct_nvidia_release_lost_display(struct comp_target *ct);
+
+static bool
+comp_window_direct_nvidia_try_reacquire_display(struct comp_target *ct);
 
 
 /*
@@ -109,6 +118,14 @@ comp_window_direct_nvidia_create(struct comp_compositor *c)
 	w->base.base.init_post_vulkan = comp_window_direct_nvidia_init_swapchain;
 	w->base.base.set_title = _update_window_title;
 	w->base.base.c = c;
+
+	/*
+	 * A headset on a bad cable drops off and comes back, we can get the
+	 * display again without restarting.
+	 */
+	w->base.loss.detect = true;
+	w->base.base.release_lost_display = comp_window_direct_nvidia_release_lost_display;
+	w->base.base.try_reacquire_display = comp_window_direct_nvidia_try_reacquire_display;
 
 	comp_window_direct_set_refresh_rate_fnptrs(&w->base);
 
@@ -275,6 +292,115 @@ comp_window_direct_nvidia_init_swapchain(struct comp_target *ct, uint32_t width,
 	cts->display = d->display;
 
 	return comp_window_direct_init_swapchain(&w_direct->base, w_direct->dpy, d->display, width, height);
+}
+
+static void
+comp_window_direct_nvidia_release_lost_display(struct comp_target *ct)
+{
+	struct comp_window_direct_nvidia *w_direct = (struct comp_window_direct_nvidia *)ct;
+
+	comp_target_swapchain_release_lost_display(&w_direct->base);
+
+	w_direct->logged_reacquire_failure = false;
+}
+
+/*!
+ * Log, once per loss, why the display could not be acquired again: this is
+ * polled and the display staying away for a while is the expected case.
+ */
+static void
+log_reacquire_failure(struct comp_window_direct_nvidia *w, const char *what, VkResult ret)
+{
+	struct comp_compositor *c = w->base.base.c;
+
+	if (w->logged_reacquire_failure) {
+		COMP_DEBUG(c, "NVIDIA: display not back yet: %s (%s)", what, vk_str_result(ret));
+		return;
+	}
+	w->logged_reacquire_failure = true;
+
+	COMP_INFO(c, "NVIDIA: display not back yet: %s (%s), will keep trying", what, vk_str_result(ret));
+}
+
+static bool
+comp_window_direct_nvidia_try_reacquire_display(struct comp_target *ct)
+{
+	struct comp_window_direct_nvidia *w_direct = (struct comp_window_direct_nvidia *)ct;
+	struct comp_target_swapchain *cts = &w_direct->base;
+	struct vk_bundle *vk = get_vk(ct);
+	VkDisplayPropertiesKHR *display_props = NULL;
+	uint32_t display_count = 0;
+	VkResult ret;
+
+	struct comp_window_direct_nvidia_display *d = comp_window_direct_nvidia_current_display(w_direct);
+	if (d == NULL) {
+		return false;
+	}
+
+	/*
+	 * The display handle is not guaranteed to survive the display going
+	 * away and coming back, so look the display up by name again.
+	 */
+	comp_compositor_blocking_begin(ct->c, "enumerating displays");
+	ret = vk_enumerate_physical_device_display_properties( //
+	    vk,                                                //
+	    vk->physical_device,                               //
+	    &display_count,                                    //
+	    &display_props);                                   //
+	comp_compositor_blocking_end(ct->c);
+	if (ret != VK_SUCCESS) {
+		log_reacquire_failure(w_direct, "could not enumerate displays", ret);
+		return false;
+	}
+
+	bool found = false;
+	for (uint32_t i = 0; i < display_count; i++) {
+		if (strcmp(display_props[i].displayName, d->name) != 0) {
+			continue;
+		}
+
+		if (d->display != display_props[i].display) {
+			COMP_INFO(ct->c, "NVIDIA: display '%s' is now 0x%016" PRIx64 ", was 0x%016" PRIx64, d->name,
+			          (uint64_t)display_props[i].display, (uint64_t)d->display);
+		}
+
+		// The name is our own copy, keep it.
+		d->display_properties = display_props[i];
+		d->display_properties.displayName = d->name;
+		d->display = display_props[i].display;
+		found = true;
+		break;
+	}
+
+	free(display_props);
+
+	if (!found) {
+		log_reacquire_failure(w_direct, "not among the Vulkan displays", VK_ERROR_INITIALIZATION_FAILED);
+		return false;
+	}
+
+	comp_compositor_blocking_begin(ct->c, "vkAcquireXlibDisplayEXT");
+	ret = vk->vkAcquireXlibDisplayEXT(vk->physical_device, w_direct->dpy, d->display);
+	comp_compositor_blocking_end(ct->c);
+	if (ret != VK_SUCCESS) {
+		log_reacquire_failure(w_direct, "vkAcquireXlibDisplayEXT failed", ret);
+		return false;
+	}
+
+	ret = comp_window_direct_recreate_surface_after_loss(cts, d->display);
+	if (ret != VK_SUCCESS) {
+		log_reacquire_failure(w_direct, "could not create a surface on it", ret);
+
+		// Start over on the next try.
+		vk->vkReleaseDisplayEXT(vk->physical_device, d->display);
+		return false;
+	}
+
+	cts->display = d->display;
+
+	COMP_INFO(ct->c, "NVIDIA: acquired display '%s' again", d->name);
+
+	return true;
 }
 
 

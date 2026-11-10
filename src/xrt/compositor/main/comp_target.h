@@ -377,6 +377,43 @@ struct comp_target
 	xrt_result_t (*request_refresh_rate)(struct comp_target *ct, float display_refresh_rate_hz);
 
 	/*!
+	 * Has the target lost the display it presents to, for example a
+	 * direct mode display that was unplugged? Once this returns true the
+	 * target will not present anything until @ref release_lost_display
+	 * and then a successful @ref try_reacquire_display have been called.
+	 *
+	 * Optional: NULL for targets that can not lose their display, or
+	 * can not detect it.
+	 *
+	 * @param ct The compositor target.
+	 */
+	bool (*is_display_lost)(struct comp_target *ct);
+
+	/*!
+	 * Destroy the swapchain and surface of a lost display and give the
+	 * display up, the target is not ready (@ref check_ready) after this.
+	 * The caller must have made sure that nothing references the target
+	 * images any more. Clears the lost state.
+	 *
+	 * Optional: set if @ref is_display_lost is.
+	 *
+	 * @param ct The compositor target.
+	 */
+	void (*release_lost_display)(struct comp_target *ct);
+
+	/*!
+	 * Try to get the display given up with @ref release_lost_display
+	 * back and create a surface on it, meant to be polled. The target
+	 * is ready (@ref check_ready) again when this returns true, the
+	 * caller then has to create the target images.
+	 *
+	 * Optional: set if @ref is_display_lost is.
+	 *
+	 * @param ct The compositor target.
+	 */
+	bool (*try_reacquire_display)(struct comp_target *ct);
+
+	/*!
 	 * Queries if a particular queue supports presentation ops/cmds for the compositor target
 	 *
 	 * @param ct            The compositor target.
@@ -746,6 +783,46 @@ comp_target_request_refresh_rate(struct comp_target *ct, float ratedisplay_refre
 	COMP_TRACE_MARKER();
 
 	return ct->request_refresh_rate(ct, ratedisplay_refresh_rate_hz);
+}
+
+/*!
+ * @copydoc comp_target::is_display_lost
+ *
+ * @public @memberof comp_target
+ * @ingroup comp_main
+ */
+static inline bool
+comp_target_is_display_lost(struct comp_target *ct)
+{
+	return ct->is_display_lost != NULL && ct->is_display_lost(ct);
+}
+
+/*!
+ * @copydoc comp_target::release_lost_display
+ *
+ * @public @memberof comp_target
+ * @ingroup comp_main
+ */
+static inline void
+comp_target_release_lost_display(struct comp_target *ct)
+{
+	COMP_TRACE_MARKER();
+
+	ct->release_lost_display(ct);
+}
+
+/*!
+ * @copydoc comp_target::try_reacquire_display
+ *
+ * @public @memberof comp_target
+ * @ingroup comp_main
+ */
+static inline bool
+comp_target_try_reacquire_display(struct comp_target *ct)
+{
+	COMP_TRACE_MARKER();
+
+	return ct->try_reacquire_display(ct);
 }
 
 /*!

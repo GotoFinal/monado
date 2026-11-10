@@ -182,6 +182,49 @@ struct comp_compositor
 
 	//! If true, part of the compositor startup will be delayed until a session is started
 	bool deferred_surface;
+
+	/*!
+	 * Names the possibly blocking call (into the Vulkan driver) that the
+	 * render thread is in right now, so that the watchdog thread can put
+	 * a stall into the log: a thread stuck in the driver leaves no other
+	 * trace. See @ref comp_compositor_blocking_begin.
+	 */
+	struct
+	{
+		//! Watchdog thread, its lock protects the fields below.
+		struct os_thread_helper oth;
+
+		//! Has the watchdog thread been started.
+		bool started;
+
+		//! String literal naming the call, NULL when not in one.
+		const char *what;
+
+		//! When the call started.
+		int64_t since_ns;
+
+		//! When the watchdog reports this call the next time.
+		int64_t next_report_ns;
+	} stall;
+
+	/*!
+	 * State of recovering from the target losing its display (direct
+	 * mode display unplugged), only touched by the render thread.
+	 */
+	struct
+	{
+		//! The target has given up its display, we are waiting for it to return.
+		bool waiting;
+
+		//! When the display was found lost.
+		int64_t lost_ns;
+
+		//! When to try to get the display back the next time.
+		int64_t next_try_ns;
+
+		//! How many times we have tried so far.
+		uint32_t tries;
+	} display_loss;
 };
 
 
@@ -216,6 +259,28 @@ comp_compositor_get_color_gain(struct comp_compositor *c)
 
 	return gain;
 }
+
+/*!
+ * Mark that the calling thread is about to make a call that can block for a
+ * long time (waiting on the display or the GPU in the Vulkan driver). If the
+ * call does not return the watchdog thread logs where the compositor is stuck.
+ * Only one such call is tracked at a time: use from the render thread, or from
+ * the thread tearing down the compositor once the render thread has stopped.
+ *
+ * @param what String literal naming the call.
+ *
+ * @private @memberof comp_compositor
+ */
+void
+comp_compositor_blocking_begin(struct comp_compositor *c, const char *what);
+
+/*!
+ * The call marked with @ref comp_compositor_blocking_begin has returned.
+ *
+ * @private @memberof comp_compositor
+ */
+void
+comp_compositor_blocking_end(struct comp_compositor *c);
 
 /*!
  * Helper define for printing Vulkan errors.

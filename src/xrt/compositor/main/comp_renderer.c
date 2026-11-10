@@ -201,9 +201,11 @@ renderer_wait_queue_idle(struct comp_renderer *r)
 	COMP_TRACE_MARKER();
 	struct vk_bundle *vk = &r->c->base.vk;
 
+	comp_compositor_blocking_begin(r->c, "vkQueueWaitIdle");
 	vk_queue_lock(vk->main_queue);
 	vk->vkQueueWaitIdle(vk->main_queue->queue);
 	vk_queue_unlock(vk->main_queue);
+	comp_compositor_blocking_end(r->c);
 }
 
 static void
@@ -634,9 +636,12 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 
 	r->buffer_count = r->c->target->image_count;
 
-	renderer_create_renderings_and_fences(r);
+	if (r->buffer_count == 0) {
+		// The target could not create its images, it has logged why.
+		return false;
+	}
 
-	assert(r->buffer_count != 0);
+	renderer_create_renderings_and_fences(r);
 
 	return true;
 }
@@ -694,7 +699,9 @@ renderer_wait_for_last_fence(struct comp_renderer *r)
 	struct vk_bundle *vk = &r->c->base.vk;
 	VkResult ret;
 
+	comp_compositor_blocking_begin(r->c, "vkWaitForFences (last frame)");
 	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
+	comp_compositor_blocking_end(r->c);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
 	}
@@ -811,7 +818,8 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 	}
 	ret = comp_target_acquire(r->c->target, &buffer_index);
 
-	while ((ret == VK_ERROR_OUT_OF_DATE_KHR) || (ret == VK_SUBOPTIMAL_KHR)) {
+	// Bounded: a target that has lost its display can stay out of date.
+	for (int tries = 0; tries < 3 && ((ret == VK_ERROR_OUT_OF_DATE_KHR) || (ret == VK_SUBOPTIMAL_KHR)); tries++) {
 		COMP_DEBUG(r->c, "Received %s.", vk_str_result(ret));
 
 		if (!renderer_ensure_images_and_renderings(r, true)) {
@@ -826,8 +834,17 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 		ret = comp_target_acquire(r->c->target, &buffer_index);
 	}
 
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
+	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+		/*
+		 * No image, the frame is skipped. Not logged as an error
+		 * every frame while the target has lost its display.
+		 */
+		if (comp_target_is_display_lost(r->c->target)) {
+			COMP_DEBUG(r->c, "comp_target_acquire: %s (display lost)", vk_str_result(ret));
+		} else {
+			COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
+		}
+		return;
 	}
 
 	r->acquired_buffer = buffer_index;
@@ -1157,6 +1174,21 @@ comp_renderer_draw(struct comp_renderer *r)
 	if (r->acquired_buffer < 0) {
 		// Ensures that renderings are created.
 		renderer_acquire_swapchain_image(r);
+	}
+
+	if (r->acquired_buffer < 0) {
+		/*
+		 * No image to render to: the target could not create its
+		 * images or the acquire failed, both happen when a direct
+		 * mode display goes away. Skip the frame like when the
+		 * target isn't ready, emulating rendering for the timing.
+		 */
+		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+		comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+
+		// Clear the rendering frame.
+		comp_frame_clear_locked(&c->frame.rendering);
+		return XRT_SUCCESS;
 	}
 
 	comp_target_update_timings(ct);

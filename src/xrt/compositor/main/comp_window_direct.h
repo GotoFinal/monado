@@ -38,6 +38,16 @@ VkResult
 comp_window_direct_create_surface_for_mode(struct comp_target_swapchain *cts, VkDisplayKHR display, int32_t mode_index);
 
 /*!
+ * Create the surface again on a display that was lost and has been acquired
+ * again: enumerates the display's modes anew (the cached mode handles are from
+ * before the loss) and creates the surface for the mode that was in use when
+ * the display was given up with @ref comp_target_swapchain_release_lost_display.
+ * The target must not have a surface.
+ */
+VkResult
+comp_window_direct_recreate_surface_after_loss(struct comp_target_swapchain *cts, VkDisplayKHR display);
+
+/*!
  * Set the @ref comp_target refresh rate functions (get_refresh_rates,
  * get_current_refresh_rate and request_refresh_rate) to the direct mode
  * implementations, which switch between the cached display modes at runtime.
