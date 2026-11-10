@@ -109,6 +109,8 @@ private:
 	{
 		std::string serial;
 		vr::ITrackedDeviceServerDriver *driver;
+		//! The HMD we already published came back (see reactivate_hmd).
+		bool hmd_readd{false};
 	};
 	std::vector<PendingAddition> pending_additions;
 	std::mutex pending_addition_mut;
@@ -118,6 +120,37 @@ private:
 
 	void
 	activate_pending(const PendingAddition &pa);
+
+	//! Activate the HMD again after the driver re-added it (its USB dropped and came back).
+	void
+	reactivate_hmd(const PendingAddition &pa);
+
+	//! Development aid (LH_DEBUG_CMD=1): run a command dropped into $XDG_RUNTIME_DIR/monado-lh-debug-cmd.
+	void
+	run_debug_command();
+
+	/*!
+	 * Unload the lighthouse driver and start a fresh instance of it, keeping our devices: the driver
+	 * re-adds the devices it finds and they are reactivated in place. Frame thread only.
+	 */
+	bool
+	reload_lighthouse_driver();
+
+	//! Bring the HMD back after its USB dropped: reload the driver once the device is on the bus again.
+	//! Frame thread only.
+	void
+	recover_lost_hmd();
+
+	//! State of @ref recover_lost_hmd.
+	struct
+	{
+		bool lost{false};
+		bool present_last_check{false};
+		int attempts{0};
+		//! Reloads done because the HMD sat in "calibrating", since it last tracked.
+		int stuck_reloads{0};
+		std::chrono::steady_clock::time_point next_check{};
+	} hmd_recovery;
 
 public:
 	//! Call with `devices_mut` held.

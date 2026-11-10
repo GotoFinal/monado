@@ -90,6 +90,19 @@ namespace {
 #endif
 
 DEBUG_GET_ONCE_LOG_OPTION(lh_log, "LIGHTHOUSE_LOG", U_LOGGING_INFO)
+// Copy the proprietary driver's own log lines, the interfaces it asks for and its vendor events into the
+// service log file. Off by default: it is a lot of synchronous writes on the driver's threads.
+DEBUG_GET_ONCE_BOOL_OPTION(lh_log_copy, "LH_LOG_COPY", false)
+DEBUG_GET_ONCE_BOOL_OPTION(lh_debug_cmd, "LH_DEBUG_CMD", false)
+// Reload the lighthouse driver when the HMD drops off USB and comes back, see Context::recover_lost_hmd.
+DEBUG_GET_ONCE_BOOL_OPTION(lh_hmd_recovery, "LH_HMD_RECOVERY", true)
+// Also reload when the HMD is connected and sees base stations but stays in "calibrating" this long
+// (0 = never). The driver sometimes never finishes its bootstrap, after a reload or at startup.
+DEBUG_GET_ONCE_NUM_OPTION(lh_hmd_stuck_reload_s, "LH_HMD_STUCK_RELOAD_S", 10)
+
+//! The lighthouse driver library, kept so it can be unloaded and loaded again.
+static void *g_lh_lib = nullptr;
+static std::string g_lh_lib_path;
 DEBUG_GET_ONCE_BOOL_OPTION(lh_load_slimevr, "LH_LOAD_SLIMEVR", false)
 DEBUG_GET_ONCE_NUM_OPTION(lh_discover_wait_ms, "LH_DISCOVER_WAIT_MS", 3000)
 DEBUG_GET_ONCE_FLOAT_OPTION(lh_stick_deadzone, "LH_STICK_DEADZONE", 0)
@@ -185,6 +198,12 @@ Context::create(const std::string &steam_install,
 			// Activate() callbacks don't race with the Update* callbacks
 			// that RunFrame() triggers below (see process_pending_additions).
 			ctx->process_pending_additions();
+			if (debug_get_bool_option_lh_debug_cmd()) {
+				ctx->run_debug_command();
+			}
+			if (debug_get_bool_option_lh_hmd_recovery()) {
+				ctx->recover_lost_hmd();
+			}
 			for (vr::IServerTrackedDeviceProvider *const &provider : ctx->providers)
 				provider->RunFrame();
 			// Pick up a room setup written while we run (Monadeck, SteamVR).
@@ -216,6 +235,10 @@ void *
 Context::GetGenericInterface(const char *pchInterfaceVersion, vr::EVRInitError *peError)
 {
 	CTX_DEBUG("Requested interface %s", pchInterfaceVersion);
+	if (debug_get_bool_option_lh_log_copy()) {
+		std::string line = std::string("[steamvr_lh] driver requested interface ") + pchInterfaceVersion;
+		u_log_copy_line(line.c_str());
+	}
 #define MATCH_INTERFACE(version, interface)                                                                            \
 	if (std::strcmp(pchInterfaceVersion, version) == 0) {                                                          \
 		return interface;                                                                                      \
@@ -243,6 +266,10 @@ Context::GetGenericInterface(const char *pchInterfaceVersion, vr::EVRInitError *
 	// Internal interfaces
 	MATCH_INTERFACE("IVRServer_XXX", &server);
 	MATCH_INTERFACE("IVRServerInternal_XXX", &server);
+	if (debug_get_bool_option_lh_log_copy()) {
+		std::string line = std::string("[steamvr_lh] interface not provided: ") + pchInterfaceVersion;
+		u_log_copy_line(line.c_str());
+	}
 	return nullptr;
 }
 
@@ -382,9 +409,273 @@ Context::process_pending_additions()
 	}
 }
 
+namespace {
+//! Is a USB device with this serial number on the bus?
+bool
+usb_serial_present(const char *serial)
+{
+	std::error_code ec;
+	for (const auto &entry : std::filesystem::directory_iterator("/sys/bus/usb/devices", ec)) {
+		FILE *f = fopen((entry.path() / "serial").c_str(), "r");
+		if (f == nullptr) {
+			continue;
+		}
+		char buf[128] = {0};
+		const bool got = fgets(buf, sizeof(buf), f) != nullptr;
+		fclose(f);
+		if (!got) {
+			continue;
+		}
+		buf[strcspn(buf, "\r\n")] = 0;
+		if (std::strcmp(buf, serial) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
+bool
+Context::reload_lighthouse_driver()
+{
+	if (g_lh_lib == nullptr || providers.empty()) {
+		return false;
+	}
+
+	// The driver stops its threads and destroys its device objects here.
+	providers[0]->Cleanup();
+
+	{
+		std::lock_guard lk(this->devices_mut);
+		if (this->hotplug_closed) {
+			// Being torn down: the context destructor cleans the driver up once more, which it
+			// tolerates, and nothing is activated again.
+			return false;
+		}
+		/*
+		 * Our devices stay, the driver's are gone: drop the pointers to them, and what the old
+		 * instance stored on our devices. It reads some of that back, and with the previous universe
+		 * still set on the HMD a new instance never finishes its bootstrap (poses stay "calibrating").
+		 */
+		if (this->hmd != nullptr) {
+			this->hmd->set_driver(nullptr);
+			this->hmd->set_display(nullptr);
+			this->hmd->clear_properties_locked();
+		}
+		for (ControllerDevice *cd : this->controller) {
+			if (cd != nullptr) {
+				cd->set_driver(nullptr);
+				cd->clear_properties_locked();
+				cd->connected = false;
+			}
+		}
+	}
+
+	/*
+	 * A real unload, not just Cleanup() + Init(): the driver keeps state in globals (it would not read
+	 * its base station database again, nor report the base stations).
+	 */
+	dlclose(g_lh_lib);
+	g_lh_lib = dlopen(g_lh_lib_path.c_str(), RTLD_LAZY);
+	void *sym = g_lh_lib != nullptr ? dlsym(g_lh_lib, "HmdDriverFactory") : nullptr;
+	vr::IServerTrackedDeviceProvider *provider = nullptr;
+	if (sym != nullptr) {
+		using HmdDriverFactory_t = void *(*)(const char *, int *);
+		int ferr = 0;
+		provider = static_cast<vr::IServerTrackedDeviceProvider *>(
+		    reinterpret_cast<HmdDriverFactory_t>(sym)(vr::IServerTrackedDeviceProvider_Version, &ferr));
+	}
+	if (provider == nullptr) {
+		CTX_ERR("Could not load the lighthouse driver again, tracking is gone until the service restarts");
+		providers.erase(providers.begin());
+		g_lh_lib = nullptr;
+		return false;
+	}
+	providers[0] = provider;
+
+	// The driver adds the devices it finds from within Init and from RunFrame, see TrackedDeviceAdded.
+	vr::EVRInitError err = provider->Init(this);
+	if (err != vr::VRInitError_None) {
+		CTX_ERR("Initialising the reloaded lighthouse driver failed: error %u", err);
+		return false;
+	}
+	return true;
+}
+
+void
+Context::recover_lost_hmd()
+{
+	using namespace std::chrono_literals;
+	auto &r = this->hmd_recovery;
+	const auto now = std::chrono::steady_clock::now();
+	if (now < r.next_check) {
+		return;
+	}
+	r.next_check = now + 500ms;
+
+	char serial[XRT_DEVICE_NAME_LEN];
+	bool connected = false;
+	bool stuck = false;
+	{
+		std::lock_guard lk(this->devices_mut);
+		if (this->hmd == nullptr || this->in_setup || this->hotplug_closed) {
+			return;
+		}
+		std::strncpy(serial, this->hmd->serial, sizeof(serial));
+		serial[sizeof(serial) - 1] = 0;
+
+		connected = this->hmd->connected.load(std::memory_order_relaxed);
+		if (connected) {
+			if (r.lost) {
+				CTX_INFO("HMD %s is connected again", serial);
+			}
+			r.lost = false;
+			r.present_last_check = false;
+			r.attempts = 0;
+
+			const int result = this->hmd->tracking_result.load(std::memory_order_relaxed);
+			const int64_t since_ns = this->hmd->tracking_result_since_ns.load(std::memory_order_relaxed);
+			const int64_t now_ns = os_monotonic_get_ns();
+			if (result == vr::TrackingResult_Running_OK) {
+				r.stuck_reloads = 0;
+			}
+			/*
+			 * Connected and seeing base stations, but the driver does not finish its bootstrap:
+			 * that happens now and then, after a reload and at startup, and a fresh driver
+			 * instance gets another go at it. This state only exists before the first lock (a
+			 * tracked HMD that loses sight reports "out of range" instead), so keep trying, a
+			 * little less often after the first few.
+			 */
+			const int64_t limit_s = debug_get_num_option_lh_hmd_stuck_reload_s();
+			const int64_t wait_s = r.stuck_reloads < 6 ? limit_s : std::max<int64_t>(limit_s, 30);
+			stuck = limit_s > 0 && result == vr::TrackingResult_Calibrating_InProgress && since_ns != 0 &&
+			        now_ns - since_ns > wait_s * (int64_t)U_TIME_1S_IN_NS;
+			if (stuck) {
+				r.stuck_reloads++;
+				// Restart the clock, the new instance needs time to get anywhere.
+				this->hmd->tracking_result_since_ns.store(now_ns, std::memory_order_relaxed);
+			}
+		}
+	}
+
+	if (connected) {
+		if (stuck) {
+			CTX_WARN("HMD %s has been calibrating for too long, reloading the lighthouse driver (try %d)",
+			         serial, r.stuck_reloads);
+			const bool ok = reload_lighthouse_driver();
+			CTX_INFO("Lighthouse driver reload %s", ok ? "done" : "failed");
+		}
+		return;
+	}
+
+	if (!r.lost) {
+		// The driver gave up on the HMD (USB error). It never opens a device again by itself.
+		r.lost = true;
+		r.present_last_check = false;
+		r.stuck_reloads = 0;
+		CTX_WARN("HMD %s disconnected, reloading the lighthouse driver once it is back on USB", serial);
+		r.next_check = now + 1s;
+		return;
+	}
+
+	// Wait until the device has been there for two checks in a row, so all its interfaces are up.
+	const bool present = usb_serial_present(serial);
+	if (!present || !r.present_last_check) {
+		r.present_last_check = present;
+		r.next_check = now + 1s;
+		return;
+	}
+
+	r.attempts++;
+	CTX_INFO("HMD %s is back on USB, reloading the lighthouse driver (attempt %d)", serial, r.attempts);
+	const bool ok = reload_lighthouse_driver();
+	CTX_INFO("Lighthouse driver reload %s", ok ? "done" : "failed");
+
+	// A successful reload makes the driver add the HMD again right away, which marks it connected.
+	// Otherwise try again, less and less often.
+	r.present_last_check = false;
+	r.next_check = std::chrono::steady_clock::now() + std::chrono::seconds(std::min(5 * r.attempts, 30));
+}
+
+void
+Context::run_debug_command()
+{
+	static int tick = 0;
+	if (++tick % 50 != 0) {
+		return; // twice a second
+	}
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	if (rt == nullptr) {
+		return;
+	}
+	std::string path = std::string(rt) + "/monado-lh-debug-cmd";
+	FILE *f = fopen(path.c_str(), "r");
+	if (f == nullptr) {
+		return;
+	}
+	char cmd[64] = {0};
+	int n = fscanf(f, "%63s", cmd);
+	fclose(f);
+	remove(path.c_str());
+	if (n < 1) {
+		return;
+	}
+	if (std::strcmp(cmd, "reload") == 0) {
+		CTX_INFO("debug command: reloading the lighthouse driver");
+		const bool ok = reload_lighthouse_driver();
+		CTX_INFO("debug command: reload %s", ok ? "done" : "failed");
+	} else {
+		CTX_WARN("debug command: unknown command '%s'", cmd);
+	}
+}
+
+void
+Context::reactivate_hmd(const PendingAddition &pa)
+{
+	HmdDevice *hmd = nullptr;
+
+	{
+		std::lock_guard lk(this->devices_mut);
+
+		hmd = this->hmd;
+		if (hmd == nullptr || hotplug_closed || std::strcmp(hmd->serial, pa.serial.c_str()) != 0) {
+			CTX_INFO("Not reactivating HMD %s, it is gone or the system is being torn down",
+			         pa.serial.c_str());
+			return;
+		}
+		hmd->set_driver(pa.driver);
+	}
+
+	// Never call into the driver with `devices_mut` held, see setup_hmd. The driver writes the HMD's
+	// properties and creates its input components again from within Activate: both land on the device
+	// we already published, which keeps its inputs (see HmdDevice::set_hmd_class).
+	vr::EVRInitError err = pa.driver->Activate(0);
+	if (err != vr::VRInitError_None) {
+		CTX_ERR("Reactivating HMD %s failed: error %u", pa.serial.c_str(), err);
+		return;
+	}
+
+	// The display component belongs to the driver's device object, which may be a new one.
+	auto *display =
+	    static_cast<vr::IVRDisplayComponent *>(pa.driver->GetComponent(vr::IVRDisplayComponent_Version));
+	if (display != nullptr) {
+		hmd->set_display(display);
+	} else {
+		CTX_WARN("Reactivated HMD %s has no IVRDisplayComponent, keeping the previous one", pa.serial.c_str());
+	}
+
+	hmd->connected = true;
+	CTX_INFO("HMD %s reactivated", pa.serial.c_str());
+}
+
 void
 Context::activate_pending(const PendingAddition &pa)
 {
+	if (pa.hmd_readd) {
+		reactivate_hmd(pa);
+		return;
+	}
+
 	size_t device_idx = 0;
 	ControllerDevice *device = nullptr;
 	bool readded = false;
@@ -530,6 +821,8 @@ Context::TrackedDeviceAdded(const char *pchDeviceSerialNumber,
                             vr::ETrackedDeviceClass eDeviceClass,
                             vr::ITrackedDeviceServerDriver *pDriver)
 {
+	bool hmd_readd = false;
+
 	{
 		std::lock_guard lk(this->devices_mut);
 
@@ -538,11 +831,18 @@ Context::TrackedDeviceAdded(const char *pchDeviceSerialNumber,
 			// device that shows up, so late controllers still make the cut.
 			this->extend_discover();
 		} else if (eDeviceClass == vr::TrackedDeviceClass_HMD) {
-			// Only controllers and trackers are hotpluggable: setup_hmd would replace `hmd` with a
-			// device that is never published, leaving the one the compositor uses without poses.
-			CTX_WARN("Ignoring HMD %s added after setup, only controllers and trackers can be hotplugged",
-			         pchDeviceSerialNumber);
-			return false;
+			// The HMD we started with can come back (its USB dropped and re-enumerated): it is
+			// activated again in place. A new HMD can't be taken in: setup_hmd would replace `hmd`
+			// with a device that is never published, leaving the one the compositor uses without
+			// poses.
+			if (this->hmd == nullptr || this->hotplug_closed ||
+			    std::strcmp(this->hmd->serial, pchDeviceSerialNumber) != 0) {
+				CTX_WARN("Ignoring HMD %s added after setup, only the HMD present at startup can "
+				         "come back",
+				         pchDeviceSerialNumber);
+				return false;
+			}
+			hmd_readd = true;
 		}
 		// Unlike upstream, devices appearing after setup are welcome: the frame
 		// thread creates them and publishes them to xrt_system_devices itself
@@ -551,6 +851,19 @@ Context::TrackedDeviceAdded(const char *pchDeviceSerialNumber,
 		// The setup below runs without `devices_mut` held, and publishes the device before the driver has
 		// finished activating it - keep discovery from ending in the middle of that.
 		this->devices_in_setup++;
+	}
+
+	if (hmd_readd) {
+		// Handed to the frame thread like a controller (see setup_controller), which also gives
+		// `devices_in_setup` back once it has activated the device.
+		CTX_INFO("HMD %s re-added, reactivating", pchDeviceSerialNumber);
+		reactivate_hmd({pchDeviceSerialNumber, pDriver, true});
+		{
+			std::lock_guard lk(this->devices_mut);
+			this->devices_in_setup--;
+		}
+		this->discover_cv.notify_all();
+		return true;
 	}
 
 	bool added = false;
@@ -640,6 +953,17 @@ Context::VendorSpecificEvent(uint32_t unWhichDevice,
                              const vr::VREvent_Data_t &eventData,
                              double eventTimeOffset)
 {
+	if (debug_get_bool_option_lh_log_copy()) {
+		// The first few of each kind, for the service log file.
+		static std::atomic<int> counts[256];
+		int c = ++counts[static_cast<uint32_t>(eventType) & 255];
+		if (c <= 5) {
+			char buf[96];
+			std::snprintf(buf, sizeof(buf), "[steamvr_lh] VendorSpecificEvent device=%u type=%u (#%d)",
+			              unWhichDevice, static_cast<uint32_t>(eventType), c);
+			u_log_copy_line(buf);
+		}
+	}
 	std::lock_guard lk(event_queue_mut);
 	this->add_event_locked({
 	    .eventType = static_cast<uint32_t>(eventType),
@@ -1057,7 +1381,21 @@ Context::ReadPropertyBatch(vr::PropertyContainerHandle_t ulContainerHandle,
 		return vr::TrackedProp_InvalidContainer;
 	if (!pBatch)
 		return vr::TrackedProp_InvalidOperation; // not verified vs steamvr
-	return device->handle_read_properties(pBatch, unBatchEntryCount);
+	vr::ETrackedPropertyError rerr = device->handle_read_properties(pBatch, unBatchEntryCount);
+	if (debug_get_bool_option_lh_log_copy()) {
+		// What the driver asks us for, the first few times per property.
+		static std::atomic<int> counts[4096];
+		for (uint32_t i = 0; i < unBatchEntryCount; i++) {
+			uint32_t prop = static_cast<uint32_t>(pBatch[i].prop);
+			if (++counts[prop & 4095] <= 3) {
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "[steamvr_lh] driver read property %u of container %llu -> error %d",
+				              prop, (unsigned long long)ulContainerHandle, (int)pBatch[i].eError);
+				u_log_copy_line(buf);
+			}
+		}
+	}
+	return rerr;
 }
 
 vr::ETrackedPropertyError
@@ -1119,6 +1457,12 @@ void
 Context::Log(const char *pchLogMessage)
 {
 	CTX_TRACE("[lighthouse]: %s", pchLogMessage);
+	// Always kept in the service log file: this is the only place the proprietary driver says
+	// what it is doing (device loss, reconnects, errors).
+	if (debug_get_bool_option_lh_log_copy() && log_level > U_LOGGING_TRACE && pchLogMessage != nullptr) {
+		std::string line = std::string("[lighthouse] ") + pchLogMessage;
+		u_log_copy_line(line.c_str());
+	}
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
@@ -1305,6 +1649,10 @@ steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsys
 		if (!driver_lib) {
 			U_LOG_IFL_E(level, "Couldn't open driver lib: %s", dlerror());
 			return !require;
+		}
+		if (g_lh_lib == nullptr) {
+			g_lh_lib = driver_lib;
+			g_lh_lib_path = steamvr + soPath;
 		}
 
 		void *sym = dlsym(driver_lib, "HmdDriverFactory");

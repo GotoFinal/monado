@@ -94,6 +94,11 @@ public:
 	//! Running_OK). Reported through @ref xrt_device::get_tracking_state.
 	mutable std::atomic<bool> tracking{false};
 
+	//! The driver's tracking result (vr::ETrackingResult) of the last pose update, and since when
+	//! (monotonic ns) it has had that value.
+	mutable std::atomic<int> tracking_result{0};
+	mutable std::atomic<int64_t> tracking_result_since_ns{0};
+
 	virtual ~Device();
 
 	xrt_input *
@@ -126,6 +131,20 @@ public:
 	//! Set the proprietary driver handle (used when a known device is re-added by the driver).
 	void
 	set_driver(vr::ITrackedDeviceServerDriver *new_driver);
+
+	vr::ITrackedDeviceServerDriver *
+	get_driver() const
+	{
+		return driver;
+	}
+
+	//! Forget what the driver stored on this device, as a freshly created device would have. Call with
+	//! `devices_mut` held.
+	void
+	clear_properties_locked()
+	{
+		properties.clear();
+	}
 
 	//! Re-read SteamVR's room setup if its files changed (at most once a second).
 	static void
@@ -241,8 +260,9 @@ public:
 	float lh_ipd{0.063}; // meters
 	struct Parts
 	{
-		xrt_hmd_parts base;
-		vr::IVRDisplayComponent *display;
+		xrt_hmd_parts base{};
+		//! Replaced when the HMD is reactivated (see set_display), read by compute_distortion.
+		std::atomic<vr::IVRDisplayComponent *> display{nullptr};
 	};
 
 	struct AnalogGainRange
@@ -289,6 +309,10 @@ public:
 
 	void
 	set_hmd_parts(std::unique_ptr<Parts> parts);
+
+	//! Swap in the display component of a reactivated HMD.
+	void
+	set_display(vr::IVRDisplayComponent *display);
 
 	xrt_result_t
 	get_brightness(float *out_brightness);

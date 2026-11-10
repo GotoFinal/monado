@@ -375,10 +375,14 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 		auto *dev = static_cast<Device *>(xdev);
 		auto &ctx = dev->ctx;
 
-		if (debug_get_bool_option_lh_standby_on_exit()) {
-			dev->driver->EnterStandby();
+		// No driver object while the lighthouse driver is being reloaded, or for a device that
+		// did not come back after a reload.
+		if (dev->driver != nullptr) {
+			if (debug_get_bool_option_lh_standby_on_exit()) {
+				dev->driver->EnterStandby();
+			}
+			dev->driver->Deactivate();
 		}
-		dev->driver->Deactivate();
 
 		// The context outlives us until the last device releases it, and its frame thread keeps
 		// running that whole time - unregister before tearing anything down so it cannot reach us.
@@ -1265,7 +1269,11 @@ HmdDevice::compute_distortion(uint32_t view, float u, float v, xrt_uv_triplet *o
 #endif
 
 	vr::EVREye eye = (view == 0) ? vr::Eye_Left : vr::Eye_Right;
-	vr::DistortionCoordinates_t coords = this->hmd_parts->display->ComputeDistortion(eye, u, v);
+	vr::IVRDisplayComponent *display = this->hmd_parts->display.load();
+	if (display == nullptr) {
+		return XRT_ERROR_POSE_NOT_ACTIVE; // The lighthouse driver is being reloaded.
+	}
+	vr::DistortionCoordinates_t coords = display->ComputeDistortion(eye, u, v);
 	out_result->r = {coords.rfRed[0], coords.rfRed[1]};
 	out_result->g = {coords.rfGreen[0], coords.rfGreen[1]};
 	out_result->b = {coords.rfBlue[0], coords.rfBlue[1]};
@@ -1281,6 +1289,15 @@ HmdDevice::set_hmd_parts(std::unique_ptr<Parts> parts)
 		this->hmd = &hmd_parts->base;
 	}
 	hmd_parts_cv.notify_all();
+}
+
+void
+HmdDevice::set_display(vr::IVRDisplayComponent *display)
+{
+	std::lock_guard lk(hmd_parts_mut);
+	if (hmd_parts) {
+		hmd_parts->display.store(display);
+	}
 }
 
 namespace {
@@ -1545,6 +1562,10 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 {
 	// Track power state so role assignment can skip powered-off devices.
 	connected.store(newPose.deviceIsConnected, std::memory_order_relaxed);
+	if (static_cast<int>(newPose.result) != tracking_result.load(std::memory_order_relaxed)) {
+		tracking_result.store(static_cast<int>(newPose.result), std::memory_order_relaxed);
+		tracking_result_since_ns.store(os_monotonic_get_ns(), std::memory_order_relaxed);
+	}
 
 	const bool valid = newPose.poseIsValid && newPose.deviceIsConnected;
 	tracking.store(valid && newPose.result == vr::TrackingResult_Running_OK, std::memory_order_relaxed);
@@ -1671,13 +1692,18 @@ Device::handle_properties(const vr::PropertyWrite_t *batch, uint32_t count)
 vr::ETrackedPropertyError
 Device::handle_read_properties(vr::PropertyRead_t *batch, uint32_t count)
 {
+	// Every entry gets its own result, the call returns the first error: stopping at the first unknown
+	// property would leave the rest of the batch, and that entry's eError, uninitialised for the driver.
+	vr::ETrackedPropertyError first = vr::ETrackedPropertyError::TrackedProp_Success;
 	for (uint32_t i = 0; i < count; ++i) {
 		vr::ETrackedPropertyError err = handle_generic_property_read(batch[i]);
-		if (err != vr::ETrackedPropertyError::TrackedProp_Success) {
-			return err;
+		batch[i].eError = err;
+		if (err != vr::ETrackedPropertyError::TrackedProp_Success &&
+		    first == vr::ETrackedPropertyError::TrackedProp_Success) {
+			first = err;
 		}
 	}
-	return vr::ETrackedPropertyError::TrackedProp_Success;
+	return first;
 }
 
 void
