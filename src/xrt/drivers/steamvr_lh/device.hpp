@@ -94,6 +94,24 @@ public:
 	//! Running_OK). Reported through @ref xrt_device::get_tracking_state.
 	mutable std::atomic<bool> tracking{false};
 
+	/*!
+	 * The system button of a hand controller, which is held back for a moment so a screenshot chord
+	 * can take it instead of the apps (`devices_mut`), see Context::handle_system_button_locked.
+	 */
+	struct
+	{
+		//! The input the button drives, once the driver has reported it.
+		xrt_input *input{nullptr};
+		//! The button is physically down.
+		bool down{false};
+		//! This press went to a screenshot, apps never see it.
+		bool swallowed{false};
+		//! When a press was seen that has not been passed on yet (monotonic ns), 0 if none.
+		int64_t pending_since_ns{0};
+		//! A press passed on after the button was already up: when to release it again, 0 if none.
+		int64_t release_at_ns{0};
+	} system_button;
+
 	//! The driver's tracking result (vr::ETrackingResult) of the last pose update, and since when
 	//! (monotonic ns) it has had that value.
 	mutable std::atomic<int> tracking_result{0};

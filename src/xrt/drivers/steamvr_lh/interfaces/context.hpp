@@ -61,6 +61,8 @@ public:
 	{
 		vr::VRInputComponentHandle_t next_handle;
 		std::unordered_map<vr::VRInputComponentHandle_t, xrt_input *> handle_to_input;
+		//! Which device a boolean component belongs to (the screenshot chord).
+		std::unordered_map<vr::VRInputComponentHandle_t, Device *> handle_to_device;
 		std::unordered_map<vr::VRInputComponentHandle_t, Vec2Components *> vec2_inputs;
 		std::unordered_map<xrt_input *, std::unique_ptr<Vec2Components>> vec2_input_to_components;
 		std::unordered_map<vr::VRInputComponentHandle_t, ControllerDevice *> skeleton_to_controller;
@@ -124,6 +126,14 @@ private:
 	//! Activate the HMD again after the driver re-added it (its USB dropped and came back).
 	void
 	reactivate_hmd(const PendingAddition &pa);
+
+	//! A system button of a hand controller went down or up. Call with `devices_mut` held.
+	void
+	handle_system_button_locked(Device *dev, xrt_input *input, bool down);
+
+	//! Pass on, or turn into a screenshot, the system presses that are being held back. Frame thread only.
+	void
+	process_system_buttons();
 
 	//! Development aid (LH_DEBUG_CMD=1): run a command dropped into $XDG_RUNTIME_DIR/monado-lh-debug-cmd.
 	void

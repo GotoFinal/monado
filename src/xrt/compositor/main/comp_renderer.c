@@ -36,6 +36,7 @@
 
 #include "main/comp_frame.h"
 #include "main/comp_mirror_to_debug_gui.h"
+#include "main/comp_screenshot.h"
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 #include "main/comp_window_peek.h"
@@ -53,6 +54,8 @@
 #include <math.h>
 
 DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
+// Height of in-headset screenshots in pixels, 0 = the full height of the rendered view.
+DEBUG_GET_ONCE_NUM_OPTION(screenshot_height, "MONADO_SCREENSHOT_HEIGHT", 0)
 #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
 
 /*
@@ -127,6 +130,12 @@ struct comp_renderer
 	struct comp_settings *settings;
 
 	struct comp_mirror_to_debug_gui mirror_to_debug_gui;
+
+	//! Off-thread writer for in-headset screenshots.
+	struct comp_screenshot screenshot;
+
+	//! GPU readback for screenshots, its own instance so they can be full size while the mirror stays small.
+	struct comp_mirror_to_debug_gui screenshot_readback;
 
 	//! @}
 
@@ -685,6 +694,26 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 		COMP_ERROR(c, "comp_mirror_init: %s", vk_str_result(ret));
 		assert(false && "Whelp, can't return a error. But should never really fail.");
 	}
+
+	// Screenshots are as large as the view by default, MONADO_SCREENSHOT_HEIGHT caps their height.
+	long shot_height = debug_get_num_option_screenshot_height();
+	ret = comp_mirror_init_with_height( //
+	    &r->screenshot_readback,       //
+	    vk,                            //
+	    &c->shaders,                   //
+	    scratch_extent,                //
+	    shot_height > 0 ? (uint32_t)shot_height : 0);
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(c, "comp_mirror_init_with_height: %s", vk_str_result(ret));
+		assert(false && "Whelp, can't return a error. But should never really fail.");
+	}
+	// So the first screenshot doesn't pay for the allocations on its frame.
+	comp_mirror_prewarm(&r->screenshot_readback, vk);
+
+	// Non-critical: a failure here just means no screenshots, not a dead compositor.
+	if (comp_screenshot_init(&r->screenshot, vk, &r->screenshot_readback) != 0) {
+		COMP_WARN(c, "comp_screenshot_init failed, screenshots disabled");
+	}
 }
 
 static void
@@ -980,6 +1009,11 @@ renderer_fini(struct comp_renderer *r)
 	// Command buffers
 	renderer_close_renderings_and_fences(r);
 
+	// Stop the worker first: it may hold readback frames from the readback's
+	// pool, which must be returned before comp_mirror_fini destroys that pool.
+	comp_screenshot_fini(&r->screenshot);
+	comp_mirror_fini(&r->screenshot_readback, vk);
+
 	// Do before layer render just in case it holds any references.
 	comp_mirror_fini(&r->mirror_to_debug_gui, vk);
 
@@ -1200,6 +1234,21 @@ comp_renderer_draw(struct comp_renderer *r)
 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
 	bool do_timewarp = !c->debug.atw_off;
 
+	/*
+	 * Screenshot this frame? Claimed here, before the render path is chosen: a
+	 * screenshot reads the per-eye scratch image after the frame is drawn, and
+	 * the fast path skips that image, so a capture frame has to take the
+	 * layer-squash path.
+	 */
+	bool take_shot = comp_screenshot_consume_request(&r->screenshot);
+	if (take_shot && comp_screenshot_is_busy(&r->screenshot)) {
+		COMP_WARN(c, "screenshot: the previous one is still being read back, request dropped");
+		take_shot = false;
+	}
+	if (take_shot) {
+		fast_path = false;
+	}
+
 	// Consistency check.
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);
 
@@ -1300,6 +1349,49 @@ comp_renderer_draw(struct comp_renderer *r)
 		    clamp_to_edge,             //
 		    extent,                    //
 		    rect);                     //
+	}
+
+	/*
+	 * One-shot in-headset screenshot (see u_screenshot_request). Uses the
+	 * mirror's kind of GPU readback of the undistorted left-eye scratch image.
+	 * Only the commands are submitted here: a worker thread waits for the GPU,
+	 * encodes the PNG and writes it, so none of that stalls the compositor.
+	 * Nothing happens on frames without a request.
+	 */
+	if (take_shot) {
+		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
+		struct render_scratch_color_image *rsci = &view->images[scratch_index];
+		VkExtent2D extent = {view->info.width, view->info.height};
+		struct xrt_normalized_rect rect = {0, 0, 1.0f, 1.0f};
+
+		/*
+		 * Sample through the UNORM view, not the sRGB one: the blit's output
+		 * is an rgba8 UNORM image that is copied as is into the PNG, so the
+		 * bytes have to stay sRGB-encoded end to end.
+		 */
+		struct xrt_frame *shot = NULL;
+		struct comp_mirror_pending_blit shot_blit = {0};
+		const int64_t shot_start_ns = os_monotonic_get_ns();
+		xrt_result_t sret = comp_mirror_blit_to_frame_async( //
+		    &r->screenshot_readback,                   //
+		    &c->base.vk,                               //
+		    frame_id,                                  //
+		    predicted_display_time_ns,                 //
+		    rsci->image,                               //
+		    rsci->unorm_view,                          //
+		    c->nr.samplers.clamp_to_edge,              //
+		    extent,                                    //
+		    rect,                                      //
+		    &shot,                                     //
+		    &shot_blit);                               //
+		if (sret == XRT_SUCCESS && shot != NULL) {
+			U_LOG_I("screenshot: %ux%u readback submitted, %.2f ms on the compositor thread", shot->width,
+			        shot->height, (double)(os_monotonic_get_ns() - shot_start_ns) / 1e6);
+			comp_screenshot_submit(&r->screenshot, shot, &shot_blit); // transfers the reference
+		} else {
+			COMP_WARN(c, "screenshot: blit failed (%d)", sret);
+		}
 	}
 
 	/*

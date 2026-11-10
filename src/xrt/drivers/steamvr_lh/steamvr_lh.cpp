@@ -20,6 +20,7 @@
 #include "util/u_device.h"
 #include "util/u_time.h"
 #include "util/u_tracking_origin.h"
+#include "util/u_screenshot.h"
 
 #include "math/m_api.h"
 
@@ -94,6 +95,8 @@ DEBUG_GET_ONCE_LOG_OPTION(lh_log, "LIGHTHOUSE_LOG", U_LOGGING_INFO)
 // service log file. Off by default: it is a lot of synchronous writes on the driver's threads.
 DEBUG_GET_ONCE_BOOL_OPTION(lh_log_copy, "LH_LOG_COPY", false)
 DEBUG_GET_ONCE_BOOL_OPTION(lh_debug_cmd, "LH_DEBUG_CMD", false)
+// Trigger + system button on a hand controller takes a screenshot, see Context::handle_system_button_locked.
+DEBUG_GET_ONCE_BOOL_OPTION(lh_screenshot_chord, "LH_SCREENSHOT_CHORD", true)
 // Reload the lighthouse driver when the HMD drops off USB and comes back, see Context::recover_lost_hmd.
 DEBUG_GET_ONCE_BOOL_OPTION(lh_hmd_recovery, "LH_HMD_RECOVERY", true)
 // Also reload when the HMD is connected and sees base stations but stays in "calibrating" this long
@@ -198,6 +201,7 @@ Context::create(const std::string &steam_install,
 			// Activate() callbacks don't race with the Update* callbacks
 			// that RunFrame() triggers below (see process_pending_additions).
 			ctx->process_pending_additions();
+			ctx->process_system_buttons();
 			if (debug_get_bool_option_lh_debug_cmd()) {
 				ctx->run_debug_command();
 			}
@@ -620,7 +624,10 @@ Context::run_debug_command()
 	if (n < 1) {
 		return;
 	}
-	if (std::strcmp(cmd, "reload") == 0) {
+	if (std::strcmp(cmd, "screenshot") == 0) {
+		CTX_INFO("debug command: requesting a screenshot");
+		u_screenshot_request();
+	} else if (std::strcmp(cmd, "reload") == 0) {
 		CTX_INFO("debug command: reloading the lighthouse driver");
 		const bool ok = reload_lighthouse_driver();
 		CTX_INFO("debug command: reload %s", ok ? "done" : "failed");
@@ -1097,6 +1104,7 @@ Context::create_component_common(vr::PropertyContainerHandle_t container,
 		CTX_DEBUG("creating component %s for %p", name, (void *)device);
 		vr::VRInputComponentHandle_t handle = device->new_input_handle_locked();
 		this->input.handle_to_input[handle] = input;
+		this->input.handle_to_device[handle] = device;
 		*pHandle = handle;
 	}
 
@@ -1130,13 +1138,129 @@ Context::CreateBooleanComponent(vr::PropertyContainerHandle_t ulContainer,
 	return create_component_common(ulContainer, pchName, pHandle);
 }
 
+// True if this device's analog trigger is currently pulled (or fully clicked).
+static bool
+device_trigger_held(const xrt_device *dev)
+{
+	bool held = false;
+	for (uint32_t i = 0; i < dev->input_count; i++) {
+		const xrt_input *in = &dev->inputs[i];
+		if (in->name == XRT_INPUT_INDEX_TRIGGER_VALUE && in->value.vec1.x >= 0.5f) {
+			held = true;
+		}
+		if (in->name == XRT_INPUT_INDEX_TRIGGER_CLICK && in->value.boolean) {
+			held = true;
+		}
+	}
+	return held;
+}
+
+/*
+ * Screenshot chord, like SteamVR: trigger + system button on a hand controller, in either order. The
+ * system press is held back for a moment so it can go to the screenshot instead of the apps (WayVR opens
+ * on it): a press with the trigger already held is a screenshot right away, one followed by the trigger
+ * within the window too, and only a press that stays alone is passed on, that much later.
+ */
+static constexpr int64_t SYSTEM_CHORD_WINDOW_NS = 100 * (int64_t)U_TIME_1MS_IN_NS;
+//! How long a press that was passed on after the button was already up stays down.
+static constexpr int64_t SYSTEM_TAP_HOLD_NS = 50 * (int64_t)U_TIME_1MS_IN_NS;
+
+void
+Context::handle_system_button_locked(Device *dev, xrt_input *input, bool down)
+{
+	auto &sb = dev->system_button;
+	sb.input = input;
+	if (down == sb.down) {
+		return;
+	}
+	sb.down = down;
+
+	const int64_t now_ns = os_monotonic_get_ns();
+	if (down) {
+		if (device_trigger_held(dev)) {
+			CTX_INFO("Screenshot requested (trigger + system on %s)", dev->serial);
+			u_screenshot_request();
+			sb.swallowed = true;
+			sb.pending_since_ns = 0;
+		} else {
+			sb.pending_since_ns = now_ns;
+		}
+		return;
+	}
+
+	if (sb.swallowed) {
+		// The whole press belonged to the screenshot.
+		sb.swallowed = false;
+	} else if (sb.pending_since_ns != 0) {
+		// A tap shorter than the window: pass it on now, as a short press.
+		sb.pending_since_ns = 0;
+		input->value.boolean = true;
+		sb.release_at_ns = now_ns + SYSTEM_TAP_HOLD_NS;
+	} else {
+		input->value.boolean = false;
+		sb.release_at_ns = 0;
+	}
+}
+
+void
+Context::process_system_buttons()
+{
+	std::lock_guard lk(this->devices_mut);
+
+	const int64_t now_ns = os_monotonic_get_ns();
+	for (ControllerDevice *dev : this->controller) {
+		if (dev == nullptr || dev->system_button.input == nullptr) {
+			continue;
+		}
+		auto &sb = dev->system_button;
+
+		if (sb.pending_since_ns != 0) {
+			if (device_trigger_held(dev)) {
+				CTX_INFO("Screenshot requested (system + trigger on %s)", dev->serial);
+				u_screenshot_request();
+				sb.swallowed = true;
+				sb.pending_since_ns = 0;
+			} else if (now_ns - sb.pending_since_ns >= SYSTEM_CHORD_WINDOW_NS) {
+				sb.pending_since_ns = 0;
+				sb.input->value.boolean = true;
+				sb.input->timestamp = now_ns;
+			}
+		}
+
+		if (sb.release_at_ns != 0 && now_ns >= sb.release_at_ns) {
+			sb.release_at_ns = 0;
+			// Unless the button went down again and that press has been passed on already.
+			const bool passed_on_again = sb.down && sb.pending_since_ns == 0 && !sb.swallowed;
+			if (!passed_on_again) {
+				sb.input->value.boolean = false;
+				sb.input->timestamp = now_ns;
+			}
+		}
+	}
+}
+
 vr::EVRInputError
 Context::UpdateBooleanComponent(vr::VRInputComponentHandle_t ulComponent, bool bNewValue, double fTimeOffset)
 {
 	std::lock_guard lk(this->devices_mut);
 	xrt_input *input = update_component_common_locked(ulComponent, fTimeOffset);
 	if (input) {
-		input->value.boolean = bNewValue;
+		bool is_system = input->name == XRT_INPUT_INDEX_SYSTEM_CLICK || //
+		                 input->name == XRT_INPUT_VIVE_SYSTEM_CLICK;
+		Device *dev = nullptr;
+		if (is_system && debug_get_bool_option_lh_screenshot_chord()) {
+			if (auto it = this->input.handle_to_device.find(ulComponent);
+			    it != this->input.handle_to_device.end()) {
+				dev = it->second;
+			}
+		}
+		bool is_hand = dev != nullptr && (dev->device_type == XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER ||
+		                                  dev->device_type == XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER);
+		if (is_hand) {
+			handle_system_button_locked(dev, input, bNewValue);
+		} else {
+			input->value.boolean = bNewValue;
+		}
 	}
 	return vr::VRInputError_None;
 }

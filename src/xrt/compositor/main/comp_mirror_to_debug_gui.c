@@ -12,6 +12,9 @@
 #include "xrt/xrt_results.h"
 #include "math/m_mathinclude.h"
 #include "main/comp_mirror_to_debug_gui.h"
+#include "util/u_debug.h"
+
+
 
 #include "cache/render_compute_pipeline_cache.h"
 #include "cache/render_shader_specialization_helpers.h"
@@ -270,6 +273,17 @@ comp_mirror_init(struct comp_mirror_to_debug_gui *m,
                  struct render_shaders *shaders,
                  VkExtent2D extent)
 {
+	// The mirror is a preview that is read back every frame it is shown: keep it small.
+	return comp_mirror_init_with_height(m, vk, shaders, extent, 1080);
+}
+
+VkResult
+comp_mirror_init_with_height(struct comp_mirror_to_debug_gui *m,
+                             struct vk_bundle *vk,
+                             struct render_shaders *shaders,
+                             VkExtent2D extent,
+                             uint32_t max_height)
+{
 	VkResult ret;
 
 	// Do this init as early as possible.
@@ -278,7 +292,11 @@ comp_mirror_init(struct comp_mirror_to_debug_gui *m,
 	double orig_width = extent.width;
 	double orig_height = extent.height;
 
-	double target_height = 1080;
+	// 0 (or anything above it) means the full height of what is rendered: never upscale.
+	double target_height = (max_height == 0) ? orig_height : (double)max_height;
+	if (target_height > orig_height) {
+		target_height = orig_height;
+	}
 
 	double mul = target_height / orig_height;
 
@@ -440,16 +458,102 @@ comp_mirror_is_ready_and_active(struct comp_mirror_to_debug_gui *m,
 	return true;
 }
 
+static xrt_result_t
+blit_to_frame(struct comp_mirror_to_debug_gui *m,
+              struct vk_bundle *vk,
+              uint64_t frame_id,
+              uint64_t predicted_display_time_ns,
+              VkImage from_image,
+              VkImageView from_view,
+              VkSampler from_sampler,
+              VkExtent2D from_extent,
+              struct xrt_normalized_rect from_rect,
+              struct xrt_frame **out_frame,
+              struct comp_mirror_pending_blit *out_pending);
+
 XRT_CHECK_RESULT xrt_result_t
-comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
-                    struct vk_bundle *vk,
-                    uint64_t frame_id,
-                    uint64_t predicted_display_time_ns,
-                    VkImage from_image,
-                    VkImageView from_view,
-                    VkSampler from_sampler,
-                    VkExtent2D from_extent,
-                    struct xrt_normalized_rect from_rect)
+comp_mirror_blit_to_frame(struct comp_mirror_to_debug_gui *m,
+                          struct vk_bundle *vk,
+                          uint64_t frame_id,
+                          uint64_t predicted_display_time_ns,
+                          VkImage from_image,
+                          VkImageView from_view,
+                          VkSampler from_sampler,
+                          VkExtent2D from_extent,
+                          struct xrt_normalized_rect from_rect,
+                          struct xrt_frame **out_frame)
+{
+	return blit_to_frame(m, vk, frame_id, predicted_display_time_ns, from_image, from_view, from_sampler,
+	                     from_extent, from_rect, out_frame, NULL);
+}
+
+XRT_CHECK_RESULT xrt_result_t
+comp_mirror_blit_to_frame_async(struct comp_mirror_to_debug_gui *m,
+                                struct vk_bundle *vk,
+                                uint64_t frame_id,
+                                uint64_t predicted_display_time_ns,
+                                VkImage from_image,
+                                VkImageView from_view,
+                                VkSampler from_sampler,
+                                VkExtent2D from_extent,
+                                struct xrt_normalized_rect from_rect,
+                                struct xrt_frame **out_frame,
+                                struct comp_mirror_pending_blit *out_pending)
+{
+	return blit_to_frame(m, vk, frame_id, predicted_display_time_ns, from_image, from_view, from_sampler,
+	                     from_extent, from_rect, out_frame, out_pending);
+}
+
+void
+comp_mirror_prewarm(struct comp_mirror_to_debug_gui *m, struct vk_bundle *vk)
+{
+	// The two big allocations a blit needs: do them now, not on the first blit's frame.
+	(void)ensure_scratch(m, vk);
+
+	struct vk_image_readback_to_xf *wrap = NULL;
+	if (vk_image_readback_to_xf_pool_get_unused_frame(vk, m->pool, &wrap)) {
+		struct xrt_frame *frame = &wrap->base_frame;
+		xrt_frame_reference(&frame, NULL); // back to the pool, which keeps the image
+	}
+}
+
+bool
+comp_mirror_blit_finish(struct comp_mirror_to_debug_gui *m, struct vk_bundle *vk, struct comp_mirror_pending_blit *pending)
+{
+	VkResult ret = VK_TIMEOUT;
+	for (int i = 0; i < 10 && ret == VK_TIMEOUT; i++) {
+		ret = vk->vkWaitForFences(vk->device, 1, &pending->fence, VK_TRUE, 1000000000);
+	}
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkWaitForFences: %s", vk_str_result(ret));
+	}
+
+	vk->vkDestroyFence(vk->device, pending->fence, NULL);
+	pending->fence = VK_NULL_HANDLE;
+
+	vk_cmd_pool_lock(&m->cmd_pool);
+	vk->vkFreeCommandBuffers(vk->device, m->cmd_pool.pool, 1, &pending->cmd);
+	vk_cmd_pool_unlock(&m->cmd_pool);
+	pending->cmd = VK_NULL_HANDLE;
+
+	// Tidies the descriptor the blit created, nothing is using it any more.
+	vk->vkResetDescriptorPool(vk->device, m->blit.descriptor_pool, 0);
+
+	return ret == VK_SUCCESS;
+}
+
+static xrt_result_t
+blit_to_frame(struct comp_mirror_to_debug_gui *m,
+              struct vk_bundle *vk,
+              uint64_t frame_id,
+              uint64_t predicted_display_time_ns,
+              VkImage from_image,
+              VkImageView from_view,
+              VkSampler from_sampler,
+              VkExtent2D from_extent,
+              struct xrt_normalized_rect from_rect,
+              struct xrt_frame **out_frame,
+              struct comp_mirror_pending_blit *out_pending)
 {
 	COMP_TRACE_MARKER();
 
@@ -653,8 +757,38 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 	// This takes a long time so make sure to trace it.
 	COMP_TRACE_BEGIN(submit_and_wait);
 
-	// Done writing commands, submit to queue, waits for command to finish.
-	ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, cmd);
+	if (out_pending != NULL) {
+		// Submit and return: the caller waits for the fence somewhere else, see comp_mirror_blit_finish.
+		VkFence fence = VK_NULL_HANDLE;
+		ret = vk->vkEndCommandBuffer(cmd);
+		if (ret == VK_SUCCESS) {
+			VkFenceCreateInfo fence_info = {
+			    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+			};
+			ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &fence);
+		}
+		if (ret == VK_SUCCESS) {
+			VkSubmitInfo submit_info = {
+			    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+			    .commandBufferCount = 1,
+			    .pCommandBuffers = &cmd,
+			};
+			ret = vk_cmd_submit_locked(vk, pool->queue, 1, &submit_info, fence);
+		}
+		if (ret == VK_SUCCESS) {
+			out_pending->fence = fence;
+			out_pending->cmd = cmd;
+		} else {
+			if (fence != VK_NULL_HANDLE) {
+				vk->vkDestroyFence(vk->device, fence, NULL);
+			}
+			vk->vkFreeCommandBuffers(vk->device, pool->pool, 1, &cmd);
+			vk->vkResetDescriptorPool(vk->device, m->blit.descriptor_pool, 0);
+		}
+	} else {
+		// Done writing commands, submit to queue, waits for command to finish.
+		ret = vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked(vk, pool, cmd);
+	}
 
 	// Stop this block.
 	COMP_TRACE_END(submit_and_wait);
@@ -672,8 +806,43 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 	wrap->base_frame.source_timestamp = wrap->base_frame.timestamp = predicted_display_time_ns;
 	wrap->base_frame.source_sequence = frame_id;
 
-	struct xrt_frame *frame = &wrap->base_frame;
+	// Transfer the single reference held on the readback frame to the caller.
+	*out_frame = &wrap->base_frame;
 	wrap = NULL;
+
+	// Tidies the descriptor we created, unless the GPU is still using it.
+	if (out_pending == NULL) {
+		vk->vkResetDescriptorPool(vk->device, m->blit.descriptor_pool, 0);
+	}
+	return XRT_SUCCESS;
+}
+
+XRT_CHECK_RESULT xrt_result_t
+comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
+                    struct vk_bundle *vk,
+                    uint64_t frame_id,
+                    uint64_t predicted_display_time_ns,
+                    VkImage from_image,
+                    VkImageView from_view,
+                    VkSampler from_sampler,
+                    VkExtent2D from_extent,
+                    struct xrt_normalized_rect from_rect)
+{
+	struct xrt_frame *frame = NULL;
+	xrt_result_t xret = comp_mirror_blit_to_frame( //
+	    m,                                         //
+	    vk,                                        //
+	    frame_id,                                  //
+	    predicted_display_time_ns,                 //
+	    from_image,                                //
+	    from_view,                                 //
+	    from_sampler,                              //
+	    from_extent,                               //
+	    from_rect,                                 //
+	    &frame);                                   //
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
 
 	u_sink_debug_push_frame(&m->debug_sink, frame);
 
@@ -681,8 +850,6 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 
 	xrt_frame_reference(&frame, NULL);
 
-	// Tidies the descriptor we created.
-	vk->vkResetDescriptorPool(vk->device, m->blit.descriptor_pool, 0);
 	return XRT_SUCCESS;
 }
 

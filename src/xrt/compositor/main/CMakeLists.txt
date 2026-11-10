@@ -23,6 +23,9 @@ add_library(
 	comp_window_debug_image.c
 	comp_mirror_to_debug_gui.c
 	comp_mirror_to_debug_gui.h
+	comp_screenshot.c
+	comp_screenshot.h
+	comp_screenshot_crop.h
 	)
 target_link_libraries(
 	comp_main
@@ -33,6 +36,7 @@ target_link_libraries(
 		aux_vk
 		comp_util
 		aux_render
+		xrt-external-stb
 		aux_render_cache
 	)
 

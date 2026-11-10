@@ -392,6 +392,7 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 			for (auto handle : dev->handles) {
 				// Remove all the handles this device has from the global tables
 				ctx->input.handle_to_input.erase(handle);
+				ctx->input.handle_to_device.erase(handle);
 				ctx->input.vec2_inputs.erase(handle);
 				ctx->input.skeleton_to_controller.erase(handle);
 			}
