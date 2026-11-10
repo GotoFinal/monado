@@ -21,6 +21,8 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
+#include <time.h>
 
 
 /*
@@ -105,6 +107,80 @@ u_log_set_output_file(const char *filename)
 	if (g_log_file == NULL) {
 		U_LOG_E("Failed to open '%s'", filename);
 	}
+}
+
+/*
+ * A second, timestamped copy of everything that is logged, next to the normal
+ * output. The service turns this on so its log can be read after the fact
+ * even when a launcher owns stderr.
+ */
+static FILE *g_log_copy_file = NULL;
+
+void
+u_log_set_copy_file(const char *filename)
+{
+	// Externally synchronized, like u_log_set_output_file.
+	if (g_log_copy_file != NULL) {
+		FILE *tmp = g_log_copy_file;
+		g_log_copy_file = NULL;
+		fclose(tmp);
+	}
+
+	if (filename == NULL) {
+		return;
+	}
+
+	g_log_copy_file = fopen(filename, "w");
+}
+
+static void
+log_copy_write(const char *str, size_t len);
+
+int
+u_log_copy_fd(void)
+{
+	FILE *f = g_log_copy_file;
+	return f != NULL ? fileno(f) : -1;
+}
+
+void
+u_log_copy_line(const char *line)
+{
+	if (line != NULL) {
+		log_copy_write(line, strlen(line));
+	}
+}
+
+static void
+log_copy_write(const char *str, size_t len)
+{
+#ifdef XRT_OS_LINUX
+	FILE *f = g_log_copy_file;
+	if (f == NULL || len == 0) {
+		return;
+	}
+
+	struct timespec ts = {0};
+	struct tm tm = {0};
+	char stamp[32];
+	clock_gettime(CLOCK_REALTIME, &ts);
+	localtime_r(&ts.tv_sec, &tm);
+	size_t n = strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+
+	// One line at a time, flushed, so the last lines before a crash are there.
+	flockfile(f);
+	fwrite(stamp, n, 1, f);
+	fprintf(f, ".%03ld ", ts.tv_nsec / 1000000);
+	fwrite(str, len, 1, f);
+	if (str[len - 1] != '\n') {
+		fputc('\n', f);
+	}
+	fflush(f);
+	funlockfile(f);
+#else
+	(void)str;
+	(void)len;
+#endif
 }
 
 
@@ -382,6 +458,7 @@ log_as_json(const char *file, const char *func, enum u_logging_level level, cons
 	// Get string and print to stderr.
 	char *out = cJSON_PrintUnformatted(root);
 	int printed = fprintf(stderr, "%s\n", out);
+	log_copy_write(out, strlen(out));
 
 	// Clean up after us.
 	cJSON_Delete(root);
@@ -445,6 +522,7 @@ do_print(const char *file, int line, const char *func, enum u_logging_level leve
 
 	FILE *output = g_log_file != NULL ? g_log_file : stderr;
 	fwrite(storage, printed, 1, output);
+	log_copy_write(storage, (size_t)printed);
 
 #if defined(XRT_OS_WINDOWS)
 	/*

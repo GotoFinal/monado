@@ -294,6 +294,29 @@ void
 u_log_set_output_file(const char *filename);
 
 /*!
+ * Also write a timestamped copy of every log line to this file (truncated on
+ * open), next to the normal output. NULL turns it off. Externally
+ * synchronized like @ref u_log_set_output_file, call it before other threads
+ * log.
+ */
+void
+u_log_set_copy_file(const char *filename);
+
+/*!
+ * Write a line to the log copy file only (see @ref u_log_set_copy_file), not
+ * to the normal output. For chatty diagnostics worth keeping on disk.
+ */
+void
+u_log_copy_line(const char *line);
+
+/*!
+ * File descriptor of the log copy file, or -1. For writing from a signal
+ * handler, where stdio can't be used.
+ */
+int
+u_log_copy_fd(void);
+
+/*!
  * @brief Main non-device-related log implementation function: do not call directly, use a macro that wraps it.
  *
  * This function always logs: level is used for printing or passed to native logging functions.
