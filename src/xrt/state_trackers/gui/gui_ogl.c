@@ -10,6 +10,7 @@
  */
 
 #include "math/m_api.h"
+#include "ogl/ogl_api.h"
 
 #include "gui_ogl.h"
 #include "gui_imgui.h"
@@ -125,4 +126,86 @@ gui_ogl_draw_background_rect(uint32_t width,
 
 	ImDrawList *bg = igGetBackgroundDrawList(viewport);
 	ImDrawList_AddImage(bg, ref, p_min, p_max, uv0, uv1, white);
+}
+
+void
+gui_ogl_draw_background_part(
+    uint32_t tex_id, bool flip_y, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1)
+{
+	const ImU32 white = 0xffffffff;
+	ImTextureRef_c ref = {
+	    ._TexID = tex_id,
+	};
+
+	// The image is stored upside down, the part is given as it is seen.
+	ImVec2 uv0 = {u0, flip_y ? 1.f - v0 : v0};
+	ImVec2 uv1 = {u1, flip_y ? 1.f - v1 : v1};
+	ImVec2 p_min = {x0, y0};
+	ImVec2 p_max = {x1, y1};
+
+	ImDrawList *bg = igGetBackgroundDrawList(igGetMainViewport());
+	ImDrawList_AddImage(bg, ref, p_min, p_max, uv0, uv1, white);
+}
+
+bool
+gui_ogl_read_small(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t size, uint8_t *out_rgba)
+{
+	// Made once, for the one context the GUI has.
+	static GLuint fbos[2] = {0, 0};
+	static GLuint small_tex = 0;
+	static uint32_t small_size = 0;
+
+	GLint old_read = 0, old_draw = 0, old_tex = 0;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_tex);
+
+	if (fbos[0] == 0) {
+		glGenFramebuffers(2, fbos);
+	}
+	if (small_tex == 0 || small_size != size) {
+		if (small_tex != 0) {
+			glDeleteTextures(1, &small_tex);
+		}
+		glGenTextures(1, &small_tex);
+		glBindTexture(GL_TEXTURE_2D, small_tex);
+		// As the images that are shown are, mostly: bytes are copied as they are.
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, old_tex);
+		small_size = size;
+	}
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_id, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, small_tex, 0);
+
+	bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+	          glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	if (ok) {
+		const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+		glDisable(GL_SCISSOR_TEST);
+		glBlitFramebuffer(0, 0, width, height, 0, 0, size, size, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (scissor) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+
+		GLint old_pack = 4;
+		glGetIntegerv(GL_PACK_ALIGNMENT, &old_pack);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[1]);
+		glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
+		glPixelStorei(GL_PACK_ALIGNMENT, old_pack);
+	}
+
+	// Do not keep hold of the texture, it is not ours.
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw);
+
+	return ok;
 }

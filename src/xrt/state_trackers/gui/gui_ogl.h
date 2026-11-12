@@ -51,6 +51,29 @@ gui_ogl_draw_background_rect(uint32_t width,
                              float max_x,
                              float max_y);
 
+/*!
+ * Draw a part of the given texture to a place in the background of the
+ * current OS window: the part from @p u0, @p v0 to @p u1, @p v1 of the image
+ * as it is seen (zero at the left and the top, one at the right and the
+ * bottom), to the pixels from @p x0, @p y0 to @p x1, @p y1 of the window.
+ *
+ * @ingroup gui
+ */
+void
+gui_ogl_draw_background_part(
+    uint32_t tex_id, bool flip_y, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1);
+
+/*!
+ * Read a small version of a texture: @p tex_id of @p width by @p height
+ * pixels scaled to @p size by @p size, four bytes a pixel, in the order the
+ * texture is stored in, into @p out_rgba. Waits for the GPU, not for every
+ * frame. False if the texture can not be read.
+ *
+ * @ingroup gui
+ */
+bool
+gui_ogl_read_small(uint32_t tex_id, uint32_t width, uint32_t height, uint32_t size, uint8_t *out_rgba);
+
 
 #ifdef __cplusplus
 }

@@ -109,6 +109,13 @@ struct gui_program
 	size_t num_texs;
 
 	struct gui_scale scale;
+
+	/*!
+	 * The width by height the scene would like the window to have, zero
+	 * when it does not care. The scene sets it while it renders, whoever
+	 * owns the window may follow it.
+	 */
+	float window_aspect;
 };
 
 /*!

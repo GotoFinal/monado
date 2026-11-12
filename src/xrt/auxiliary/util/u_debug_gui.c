@@ -42,10 +42,15 @@ u_debug_gui_stop(struct u_debug_gui **debug_ui)
 #include "util/u_var.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
+#include "util/u_file.h"
 #include "util/u_trace_marker.h"
 
 #include "gui/gui_common.h"
 #include "gui/gui_sdl2.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 #ifdef XRT_BUILD_DRIVER_QWERTY
 #include "qwerty_interface.h"
@@ -72,17 +77,174 @@ struct u_debug_gui
 
 	struct os_thread_helper oth;
 
+	//! The size and the wanted shape of the window when they were last looked at, see fit_window.
+	struct
+	{
+		int w, h;
+		float aspect;
+	} fit;
+
+	//! The size of the window is to be kept, it changed at that time (SDL ticks), see keep_size.
+	bool size_changed;
+	Uint64 size_changed_at;
+
 #ifdef XRT_BUILD_DRIVER_QWERTY
 	bool qwerty_enabled;
 #endif
 };
 
-#ifdef XRT_BUILD_DRIVER_QWERTY
+//! The size of the window is kept in this file in the config directory, so it opens as large as it was left.
+#define WINDOW_SIZE_FILE "debug_gui_window.conf"
+
+//! Milliseconds a new size of the window has to hold before it is kept: not every step of a drag is written.
+#define WINDOW_SIZE_SETTLE_MS (1000)
+
+static void
+window_size_load(int *out_w, int *out_h)
+{
+	FILE *f = u_file_open_file_in_config_dir(WINDOW_SIZE_FILE, "r");
+	if (f == NULL) {
+		return;
+	}
+
+	char name[32];
+	int value;
+	int w = 0, h = 0;
+	while (fscanf(f, "%31s %d", name, &value) == 2) {
+		if (strcmp(name, "width") == 0) {
+			w = value;
+		} else if (strcmp(name, "height") == 0) {
+			h = value;
+		}
+	}
+	fclose(f);
+
+	if (w >= 64 && h >= 64 && w <= 16384 && h <= 16384) {
+		*out_w = w;
+		*out_h = h;
+	}
+}
+
+static void
+window_size_save(int w, int h)
+{
+	FILE *f = u_file_open_file_in_config_dir(WINDOW_SIZE_FILE, "w");
+	if (f == NULL) {
+		return;
+	}
+
+	fprintf(f, "width %d\nheight %d\n", w, h);
+	fclose(f);
+}
+
+/*!
+ * Give the window the shape the scene asks for, a mirror that would
+ * otherwise have bars next to it. The side that was changed leads: a new
+ * height gives the width, otherwise the width gives the height, and both
+ * shrink if that is larger than the screen. Only when the window or the
+ * wanted shape has changed since the last look, so a window that does not
+ * take the size (tiled) is left alone.
+ */
+static void
+fit_window(struct u_debug_gui *p)
+{
+	const float aspect = p->base.window_aspect;
+	if (!(aspect > 0.01f)) {
+		p->fit.aspect = 0.0f;
+		return;
+	}
+
+	const Uint32 flags = SDL_GetWindowFlags(p->sdl2.win);
+	if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0) {
+		return;
+	}
+
+	int w = 0, h = 0;
+	SDL_GetWindowSize(p->sdl2.win, &w, &h);
+	if (w <= 0 || h <= 0) {
+		return;
+	}
+
+	// The shape is compared in what it makes of the height, it comes from pixel counts.
+	const bool same_aspect = fabsf(aspect - p->fit.aspect) * (float)h < 0.5f * aspect;
+	if (w == p->fit.w && h == p->fit.h && same_aspect) {
+		return;
+	}
+	const bool height_led = same_aspect && w == p->fit.w && h != p->fit.h;
+	p->fit.w = w;
+	p->fit.h = h;
+	p->fit.aspect = aspect;
+
+	int new_w = w;
+	int new_h = h;
+	if (height_led) {
+		new_w = (int)lroundf((float)h * aspect);
+	} else {
+		new_h = (int)lroundf((float)w / aspect);
+	}
+
+	SDL_Rect screen;
+	const int display = SDL_GetWindowDisplayIndex(p->sdl2.win);
+	if (display >= 0 && SDL_GetDisplayUsableBounds(display, &screen) == 0) {
+		// Some room for the title bar of the window.
+		const int max_h = screen.h * 9 / 10;
+		if (new_h > max_h) {
+			new_h = max_h;
+			new_w = (int)lroundf((float)new_h * aspect);
+		}
+		if (new_w > screen.w) {
+			new_w = screen.w;
+			new_h = (int)lroundf((float)new_w / aspect);
+		}
+	}
+
+	if (new_w < 1 || new_h < 1 || (new_w == w && new_h == h)) {
+		return;
+	}
+
+	SDL_SetWindowSize(p->sdl2.win, new_w, new_h);
+}
+
+/*!
+ * Keep the size of the window for the next start, once it has held for a
+ * moment, or right away when @p now is set. Not a maximised or full screen
+ * size: the window opens as large as it was before that.
+ */
+static void
+keep_size(struct u_debug_gui *p, bool now)
+{
+	if (!p->size_changed) {
+		return;
+	}
+	if (!now && SDL_GetTicks64() - p->size_changed_at < WINDOW_SIZE_SETTLE_MS) {
+		return;
+	}
+	p->size_changed = false;
+
+	const Uint32 flags = SDL_GetWindowFlags(p->sdl2.win);
+	if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0) {
+		return;
+	}
+
+	int w = 0, h = 0;
+	SDL_GetWindowSize(p->sdl2.win, &w, &h);
+	if (w > 0 && h > 0) {
+		window_size_save(w, h);
+	}
+}
+
 static void
 on_event(struct gui_program *p, const SDL_Event *event, void *userdata)
 {
 	struct u_debug_gui *debug_gui = (struct u_debug_gui *)userdata;
 
+	if (event->type == SDL_WINDOWEVENT && event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED &&
+	    event->window.windowID == SDL_GetWindowID(debug_gui->sdl2.win)) {
+		debug_gui->size_changed = true;
+		debug_gui->size_changed_at = SDL_GetTicks64();
+	}
+
+#ifdef XRT_BUILD_DRIVER_QWERTY
 	/*
 	 * Caution here, qwerty driver is being accessed by the main thread as
 	 * well. Programs that host their own scene may start the GUI without
@@ -91,8 +253,17 @@ on_event(struct gui_program *p, const SDL_Event *event, void *userdata)
 	if (debug_gui->qwerty_enabled && p->xsysd != NULL) {
 		qwerty_process_event(p->xsysd->static_xdevs, p->xsysd->static_xdev_count, *event);
 	}
-}
 #endif
+}
+
+static void
+on_frame_end(struct gui_program *p, void *userdata)
+{
+	struct u_debug_gui *debug_gui = (struct u_debug_gui *)userdata;
+
+	fit_window(debug_gui);
+	keep_size(debug_gui, false);
+}
 
 static void *
 u_debug_gui_run_thread(void *ptr)
@@ -101,10 +272,14 @@ u_debug_gui_run_thread(void *ptr)
 
 	struct u_debug_gui *debug_gui = (struct u_debug_gui *)ptr;
 
+	int width = 1920;
+	int height = 1080;
+	window_size_load(&width, &height);
+
 	struct gui_sdl2_config cfg = {
 	    .window_title = debug_gui->udgci.window_title,
-	    .width = 1920,
-	    .height = 1080,
+	    .width = width,
+	    .height = height,
 	    .gl_major = 4,
 	    .gl_minor = 5,
 	    .init_sdl = false,
@@ -133,13 +308,14 @@ u_debug_gui_run_thread(void *ptr)
 #endif
 
 	struct gui_sdl2_callbacks cbs = {
-#ifdef XRT_BUILD_DRIVER_QWERTY
 	    .on_event = on_event,
-#endif
+	    .on_frame_end = on_frame_end,
 	    .userdata = debug_gui,
 	};
 
 	gui_sdl2_loop(&debug_gui->sdl2, &debug_gui->base, &cbs);
+
+	keep_size(debug_gui, true);
 
 	// All scenes should be destroyed by now.
 	gui_scene_manager_destroy(&debug_gui->base);

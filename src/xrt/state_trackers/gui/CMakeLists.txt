@@ -10,6 +10,8 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 add_library(
 	st_gui_base STATIC
 	gui_common.h
+	gui_crop.c
+	gui_crop.h
 	gui_draw.c
 	gui_draw.h
 	gui_draw_var.c

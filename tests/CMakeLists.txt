@@ -55,6 +55,9 @@ endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform tests_binding_registry)
 endif()
+if(TARGET st_gui_base)
+	list(APPEND tests tests_gui_crop)
+endif()
 if(XRT_HAVE_OPENGL
    AND XRT_HAVE_OPENGL_GLX
    AND XRT_HAVE_SDL2
@@ -173,6 +176,10 @@ if(XRT_HAVE_VULKAN)
 			aux_math
 			xrt-interfaces
 		)
+endif()
+
+if(TARGET st_gui_base)
+	target_link_libraries(tests_gui_crop PRIVATE st_gui_base)
 endif()
 
 if(XRT_FEATURE_OPENXR)
