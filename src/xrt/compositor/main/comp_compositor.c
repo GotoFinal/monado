@@ -64,6 +64,7 @@
 #include "util/u_verify.h"
 
 #include "util/comp_vulkan.h"
+#include "util/comp_render.h"
 #include "main/comp_compositor.h"
 #include "main/comp_frame.h"
 
@@ -535,6 +536,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	    !c->peek &&                               //
 	    !c->mirroring_to_debug_gui &&             //
 	    !c->debug.disable_fast_path &&            //
+	    c->debug.mirror_view_mask == 0 &&         //
 	    can_do_one_projection_layer_fast_path(c); //
 	c->base.frame_params.one_projection_layer_fast_path = fast_path;
 
@@ -613,6 +615,41 @@ static xrt_result_t
 compositor_get_display_color_gain(struct xrt_compositor *xc, struct xrt_colour_rgb_f32 *out_gain)
 {
 	*out_gain = comp_compositor_get_color_gain(comp_compositor(xc));
+
+	return XRT_SUCCESS;
+}
+
+/*
+ * The supersample filter lives in the compute renderer, the graphics
+ * (non compute) renderer always takes the single sample.
+ */
+static xrt_result_t
+compositor_set_supersample_filter(struct xrt_compositor *xc, bool enabled)
+{
+	struct comp_compositor *c = comp_compositor(xc);
+
+	if (!c->settings.use_compute) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	if (comp_render_get_supersample_filter() != enabled) {
+		COMP_INFO(c, "Supersample filter switched %s.", enabled ? "on" : "off");
+	}
+	comp_render_set_supersample_filter(enabled);
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+compositor_get_supersample_filter(struct xrt_compositor *xc, bool *out_enabled)
+{
+	struct comp_compositor *c = comp_compositor(xc);
+
+	if (!c->settings.use_compute) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	*out_enabled = comp_render_get_supersample_filter();
 
 	return XRT_SUCCESS;
 }
@@ -1547,6 +1584,8 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	iface->set_display_color_gain = compositor_set_display_color_gain;
 	iface->get_display_color_gain = compositor_get_display_color_gain;
 	iface->get_gpu_memory_info = compositor_get_gpu_memory_info;
+	iface->set_supersample_filter = compositor_set_supersample_filter;
+	iface->get_supersample_filter = compositor_get_supersample_filter;
 	iface->destroy = compositor_destroy;
 	c->frame.waited.id = -1;
 	c->frame.rendering.id = -1;
@@ -1748,6 +1787,7 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	u_var_add_ro_f32(c, &c->compositor_frame_times.fps, "FPS (Compositor)");
 	u_var_add_bool(c, &c->debug.atw_off, "Debug: ATW OFF");
 	u_var_add_bool(c, &c->debug.disable_fast_path, "Debug: Disable fast path");
+	u_var_add_u32(c, &c->debug.mirror_view_mask, "Mirror views (bit per view)");
 	u_var_add_f32_timing(c, c->compositor_frame_times.debug_var, "Frame Times (Compositor)");
 
 	// Only add active views.

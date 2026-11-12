@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 13
+#define MND_API_VERSION_MINOR 14
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -1028,6 +1028,48 @@ mnd_root_set_display_color_gain(mnd_root_t *root, float r, float g, float b);
  */
 mnd_result_t
 mnd_root_get_display_color_gain(mnd_root_t *root, float *out_r, float *out_g, float *out_b);
+
+/*!
+ * Switch the compositor's supersample filter on or off. With it an app image
+ * that has more texels than the view it is shown in has pixels (a render
+ * scale above 100%, see @ref mnd_root_set_default_view_scale) is read with
+ * several samples per pixel and averaged, which removes the shimmer a single
+ * sample gives and makes the image a little softer. Every pixel takes as many
+ * samples as the texels it covers ask for, so towards the edge of a lens,
+ * which squeezes the image there, it also acts at 100%. Takes effect from the
+ * next frame.
+ *
+ * Supported in version 1.14 and above.
+ *
+ * @since 1.14
+ *
+ * @param root    The libmonado state.
+ * @param enabled True to switch the filter on.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         service's compositor has no such filter, MND_ERROR_OPERATION_FAILED
+ *         otherwise.
+ */
+mnd_result_t
+mnd_root_set_supersample_filter(mnd_root_t *root, bool enabled);
+
+/*!
+ * Is the compositor's supersample filter on, see
+ * @ref mnd_root_set_supersample_filter.
+ *
+ * Supported in version 1.14 and above.
+ *
+ * @since 1.14
+ *
+ * @param root             The libmonado state.
+ * @param[out] out_enabled True if the filter is on.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         service's compositor has no such filter, MND_ERROR_OPERATION_FAILED
+ *         otherwise.
+ */
+mnd_result_t
+mnd_root_get_supersample_filter(mnd_root_t *root, bool *out_enabled);
 
 #ifdef __cplusplus
 }

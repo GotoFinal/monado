@@ -17,12 +17,16 @@ extern "C" {
 #endif
 
 static inline struct render_distortion_spec
-render_make_distortion_spec(uint32_t distortion_texel_count, VkBool32 do_timewarp, uint32_t view_count)
+render_make_distortion_spec(uint32_t distortion_texel_count,
+                            VkBool32 do_timewarp,
+                            uint32_t view_count,
+                            VkBool32 do_overlay)
 {
 	struct render_distortion_spec spec = {
 	    .distortion_texel_count = (int32_t)distortion_texel_count,
 	    .do_timewarp = do_timewarp,
 	    .view_count = (int32_t)view_count,
+	    .do_overlay = do_overlay,
 	};
 
 	return spec;

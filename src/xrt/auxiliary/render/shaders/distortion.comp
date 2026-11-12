@@ -17,11 +17,17 @@ layout(constant_id = 1) const bool k_do_timewarp = false;
 // Number of views (1 = mono, 2 = stereo). Sized at pipeline creation.
 layout(constant_id = 2) const int k_view_count = 2;
 
+// Should the overlay images be blended over the source, see read_overlay. A
+// constant and not a value of the dispatch: the code is a good part of this
+// shader, and having it in costs the pipelines that never run it.
+layout(constant_id = 3) const bool k_do_overlay = false;
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D source[k_view_count];
 layout(set = 0, binding = 1) uniform sampler2D distortion[3 * k_view_count];
 layout(set = 0, binding = 2) uniform writeonly restrict image2D target;
+layout(set = 0, binding = 4) uniform sampler2D overlay[k_view_count];
 layout(set = 0, binding = 3, std140) uniform restrict Config
 {
 	ivec4 views[2];
@@ -33,6 +39,31 @@ layout(set = 0, binding = 3, std140) uniform restrict Config
 	// Final output colour gain (white point tint), w != 0 means apply it.
 	// Must match render_color_gain_data in C code.
 	vec4 color_gain;
+
+	// Per view: the fewest samples per target pixel and axis, see main.
+	ivec4 sample_grid;
+
+	// Per view: the most, where larger the grid is sized for every pixel.
+	ivec4 sample_grid_max;
+
+	// x: source texels per axis one sample is good for, when sizing per pixel.
+	vec4 sample_grid_texels;
+
+	// The overlay images, see read_overlay. x: the most samples per target
+	// pixel and axis of them. y and z: how many overlay_rect each view has.
+	ivec4 overlay;
+
+	// As post_transform and the two timewarp transforms, for the overlay images.
+	vec4 overlay_post_transform[2];
+	mat4 overlay_timewarp_scanout_begin[2];
+	mat4 overlay_timewarp_scanout_end[2];
+
+	// Per view, four each: outside of these the overlay image is empty.
+	// Two corners in its UV, xy the smaller one.
+	vec4 overlay_rect[2 * 4];
+
+	// Per view: the part of the overlay image that may be read, as the rects.
+	vec4 overlay_bounds[2];
 }ubo;
 
 
@@ -68,6 +99,40 @@ vec2 position_to_uv(ivec2 extent, uint ix, uint iy)
 	return dist_uv;
 }
 
+// As position_to_uv, for a position inside the target image in pixels
+// (the centre of pixel 0 is at 0.5).
+vec2 position_to_uv_sub(ivec2 extent, vec2 pos)
+{
+	vec2 dist_uv = pos / vec2(float(extent.x), float(extent.y));
+
+	return (dist_uv * STRETCH) + OFFSET;
+}
+
+/*
+ * A distortion image at dist_uv with the weights of the four texels worked
+ * out here. The sampler places a bilinear sample in steps of 1/256 of a texel
+ * of the distortion image, which moves what it returns by a twentieth of a
+ * source texel and more: fine for one sample, but the samples of a grid are
+ * a fraction of a source texel apart.
+ */
+vec2 distortion_uv_unrounded(uint index, vec2 dist_uv)
+{
+	vec2 p = dist_uv * DIM - 0.5;
+	vec2 base = clamp(floor(p), vec2(0.0), vec2(DIM - 2.0));
+	vec2 f = p - base;
+
+	// At the corner the four texels share a gather can only pick these four.
+	vec2 corner = (base + 1.0) / DIM;
+	vec4 us = textureGather(distortion[index], corner, 0);
+	vec4 vs = textureGather(distortion[index], corner, 1);
+
+	// A gather returns the texels (0, 1), (1, 1), (1, 0) and (0, 0).
+	vec2 top = mix(vec2(us.w, vs.w), vec2(us.z, vs.z), f.x);
+	vec2 bottom = mix(vec2(us.x, vs.x), vec2(us.y, vs.y), f.x);
+
+	return mix(top, bottom, f.y);
+}
+
 vec2 transform_uv_subimage(vec2 uv, uint iz)
 {
 	vec2 values = uv;
@@ -79,7 +144,10 @@ vec2 transform_uv_subimage(vec2 uv, uint iz)
 	return values.xy;
 }
 
-vec2 transform_uv_timewarp(vec2 uv, uint iz, float scanout_fraction)
+// Of the row being written, from the target position like scanout_fraction in mesh.vert, set by main.
+float scanout_fraction;
+
+vec2 timewarp_uv(vec2 uv, uint iz, mat4 scanout_begin, mat4 scanout_end)
 {
 	vec4 values = vec4(uv, -1, 1);
 
@@ -88,8 +156,8 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz, float scanout_fraction)
 	values.y = -values.y; // Flip to OpenXR coordinate system.
 
 	// Timewarp including scanline timewarp for rolling refresh panels.
-	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - scanout_fraction) +
-	         ubo.transform_timewarp_scanout_end[iz] * values * scanout_fraction;
+	values = scanout_begin * values * (1 - scanout_fraction) +
+	         scanout_end * values * scanout_fraction;
 	values.xy = values.xy * (1.0 / max(values.w, 0.00001));
 
 	// From [-1, 1] to [0, 1]
@@ -99,13 +167,220 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz, float scanout_fraction)
 	return values.xy;
 }
 
-vec2 transform_uv(vec2 uv, uint iz, float scanout_fraction)
+vec2 transform_uv_timewarp(vec2 uv, uint iz)
+{
+	return timewarp_uv(uv, iz, ubo.transform_timewarp_scanout_begin[iz], ubo.transform_timewarp_scanout_end[iz]);
+}
+
+vec2 transform_uv(vec2 uv, uint iz)
 {
 	if (k_do_timewarp) {
-		uv = transform_uv_timewarp(uv, iz, scanout_fraction);
+		uv = transform_uv_timewarp(uv, iz);
 	}
 
 	return transform_uv_subimage(uv, iz);
+}
+
+// As transform_uv, from the view to the overlay image of the view.
+vec2 transform_uv_overlay(vec2 uv, uint iz)
+{
+	if (k_do_timewarp) {
+		uv = timewarp_uv(uv, iz, ubo.overlay_timewarp_scanout_begin[iz], ubo.overlay_timewarp_scanout_end[iz]);
+	}
+
+	return uv * ubo.overlay_post_transform[iz].zw + ubo.overlay_post_transform[iz].xy;
+}
+
+/*
+ * What one target pixel to the right (dx) and one down (dy) are in the UV the
+ * distortion gives, at the target pixel around pos.
+ *
+ * Taken over half a texel of the distortion image to each side and not from
+ * the neighbouring pixels: a bilinear sample is placed in steps of 1/256 of a
+ * texel, a target pixel is a small fraction of a texel of the distortion
+ * image, and the difference of two neighbours is off by a tenth either way.
+ * Green stands in for all three channels, they differ by under a percent.
+ */
+void footprint_uv(ivec2 extent, vec2 pos, uint iz, out vec2 dx, out vec2 dy)
+{
+	vec2 h = 0.5 * vec2(extent) / DIM;
+
+	// Not past the view, the distortion image ends there.
+	vec2 lo = max(pos - h, vec2(0.0));
+	vec2 hi = min(pos + h, vec2(extent));
+
+	vec2 x0 = texture(distortion[k_view_count * 1 + iz], position_to_uv_sub(extent, vec2(lo.x, pos.y))).xy;
+	vec2 x1 = texture(distortion[k_view_count * 1 + iz], position_to_uv_sub(extent, vec2(hi.x, pos.y))).xy;
+	vec2 y0 = texture(distortion[k_view_count * 1 + iz], position_to_uv_sub(extent, vec2(pos.x, lo.y))).xy;
+	vec2 y1 = texture(distortion[k_view_count * 1 + iz], position_to_uv_sub(extent, vec2(pos.x, hi.y))).xy;
+
+	dx = (x1 - x0) / (hi.x - lo.x);
+	dy = (y1 - y0) / (hi.y - lo.y);
+}
+
+/*
+ * How many source texels a target pixel with that footprint covers along its
+ * longer axis. Without the timewarp, which turns the view but barely changes
+ * its scale.
+ */
+float footprint_texels(vec2 dx, vec2 dy, uint iz)
+{
+	// From view UV to texels of the part of the source that is the view.
+	vec2 scale = abs(ubo.post_transform[iz].zw) * vec2(textureSize(source[iz], 0));
+
+	return max(length(dx * scale), length(dy * scale));
+}
+
+/*
+ * Is any of the rects that the overlay image of the view has something in
+ * within the box from lo to hi, in the UV of the image?
+ */
+bool overlay_in_reach(vec2 lo, vec2 hi, uint iz)
+{
+	int count = iz == 0 ? ubo.overlay.y : ubo.overlay.z;
+
+	for (int i = 0; i < count; i++) {
+		vec4 rect = ubo.overlay_rect[iz * 4 + i];
+
+		if (all(lessThanEqual(lo, rect.zw)) && all(greaterThanEqual(hi, rect.xy))) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * The app's image of a view may be larger than the part it rendered this
+ * frame: xrizer keeps a swapchain that got too large when the game renders
+ * smaller again (a lower render scale), and copies the frame into its corner.
+ * What is outside of the sub image is an older frame, or nothing. Past the
+ * edge of the sub image the source is black, as past the edge of a whole image
+ * with the clamp to border sampler; up to it the texels at its edge are read,
+ * never the ones next to them.
+ *
+ * Returns the sub image in xy and zw, and the same half a texel smaller, where
+ * a bilinear sample reads only texels of the sub image, in r_inner.
+ */
+vec4 source_bounds(uint iz, out vec4 r_inner)
+{
+	vec2 a = ubo.post_transform[iz].xy;
+	vec2 b = a + ubo.post_transform[iz].zw; // zw is negative for a flipped image.
+	vec2 lo = min(a, b);
+	vec2 hi = max(a, b);
+	vec2 half_texel = 0.5 / vec2(textureSize(source[iz], 0));
+
+	r_inner = vec4(lo + half_texel, max(hi - half_texel, lo + half_texel));
+
+	return vec4(lo, hi);
+}
+
+float source_channel(uint iz, vec2 uv, vec4 bounds, vec4 inner, int channel)
+{
+	if (any(lessThan(uv, bounds.xy)) || any(greaterThan(uv, bounds.zw))) {
+		return 0.0;
+	}
+
+	return texture(source[iz], clamp(uv, inner.xy, inner.zw))[channel];
+}
+
+/*
+ * A sample of the overlay image of the view. Only the texels around the rects
+ * were written for this frame, with empty ones outermost: a sample from
+ * outside of those is one of nothing, and is taken from the empty ones.
+ */
+vec4 overlay_texture(uint iz, vec2 uv)
+{
+	return texture(overlay[iz], clamp(uv, ubo.overlay_bounds[iz].xy, ubo.overlay_bounds[iz].zw));
+}
+
+/*
+ * The layers above the app's projection layer, squashed into an image of
+ * their own for the view with premultiplied alpha, go over what is read of
+ * the source. The source is then the app's image itself, read with its own
+ * sample grid and the whole timewarp, where squashing it together with the
+ * other layers would bring it down to the size of the scratch image first.
+ *
+ * This reads the overlay image for a pixel, as the distortion reads a scratch
+ * image that holds every layer: one sample per channel, and where the lens
+ * squeezes the view into fewer pixels, as many as the texels the pixel covers
+ * ask for. Most pixels of most frames have no such layer near them, the
+ * rects in the UBO say where they are, and the image is only read there.
+ *
+ * dx and dy are the footprint of the pixel, only needed for the grid; r_uv,
+ * g_uv and b_uv are the distortion at the centre of the pixel as the single
+ * sample reads it.
+ */
+void read_overlay(ivec2 extent, uint ix, uint iy, uint iz, vec2 dx, vec2 dy, vec2 r_uv, vec2 g_uv, vec2 b_uv, out vec3 rgb, out vec3 alpha)
+{
+	rgb = vec3(0.0);
+	alpha = vec3(0.0);
+
+	int grid_max = ubo.overlay.x;
+	vec2 scale = abs(ubo.overlay_post_transform[iz].zw);
+
+	vec2 r_t = transform_uv_overlay(r_uv, iz);
+	vec2 g_t = transform_uv_overlay(g_uv, iz);
+	vec2 b_t = transform_uv_overlay(b_uv, iz);
+
+	// As far as the samples of a grid can be from those three.
+	vec2 reach = grid_max > 1 ? 0.5 * (abs(dx) + abs(dy)) * scale : vec2(0.0);
+
+	if (!overlay_in_reach(min(r_t, min(g_t, b_t)) - reach, max(r_t, max(g_t, b_t)) + reach, iz)) {
+		return;
+	}
+
+	int grid = 1;
+
+	if (grid_max > 1) {
+		vec2 texels = scale * vec2(textureSize(overlay[iz], 0));
+
+		grid = clamp(int(ceil(max(length(dx * texels), length(dy * texels)) / ubo.sample_grid_texels.x)), 1, grid_max);
+	}
+
+	if (grid <= 1) {
+		vec4 r = overlay_texture(iz, r_t);
+		vec4 g = overlay_texture(iz, g_t);
+		vec4 b = overlay_texture(iz, b_t);
+
+		rgb = vec3(r.r, g.g, b.b);
+		alpha = vec3(r.a, g.a, b.a);
+		return;
+	}
+
+	// The samples placed from the centre of the pixel, as for the source, see main.
+	vec2 dist_uv = position_to_uv_sub(extent, vec2(float(ix), float(iy)) + 0.5);
+
+	r_uv = distortion_uv_unrounded(k_view_count * 0 + iz, dist_uv);
+	g_uv = distortion_uv_unrounded(k_view_count * 1 + iz, dist_uv);
+	b_uv = distortion_uv_unrounded(k_view_count * 2 + iz, dist_uv);
+
+	g_t = transform_uv_overlay(g_uv, iz);
+	r_t = transform_uv_overlay(r_uv, iz);
+	b_t = transform_uv_overlay(b_uv, iz);
+	vec2 tx = transform_uv_overlay(g_uv + dx, iz) - g_t;
+	vec2 ty = transform_uv_overlay(g_uv + dy, iz) - g_t;
+
+	const float step = 1.0 / float(grid);
+
+	for (int sy = 0; sy < grid; sy++) {
+		for (int sx = 0; sx < grid; sx++) {
+			vec2 o = (vec2(float(sx), float(sy)) + 0.5) * step - 0.5;
+			vec2 d = tx * o.x + ty * o.y;
+
+			vec4 r = overlay_texture(iz, r_t + d);
+			vec4 g = overlay_texture(iz, g_t + d);
+			vec4 b = overlay_texture(iz, b_t + d);
+
+			rgb += vec3(r.r, g.g, b.b);
+			alpha += vec3(r.a, g.a, b.a);
+		}
+	}
+
+	rgb *= step * step;
+
+	// Divided, so that samples that are all opaque come to exactly one.
+	alpha /= float(grid * grid);
 }
 
 void main()
@@ -121,26 +396,136 @@ void main()
 		return;
 	}
 
-	vec2 dist_uv = position_to_uv(extent, ix, iy);
-
-	vec2 r_uv = texture(distortion[k_view_count * 0 + iz], dist_uv).xy;
-	vec2 g_uv = texture(distortion[k_view_count * 1 + iz], dist_uv).xy;
-	vec2 b_uv = texture(distortion[k_view_count * 2 + iz], dist_uv).xy;
-
 	// Use the center of the row, same half pixel offset as in position_to_uv.
-	float scanout_fraction = (float(iy) + 0.5) / float(extent.y);
+	scanout_fraction = (float(iy) + 0.5) / float(extent.y);
 
-	// Do any transformation needed.
-	r_uv = transform_uv(r_uv, iz, scanout_fraction);
-	g_uv = transform_uv(g_uv, iz, scanout_fraction);
-	b_uv = transform_uv(b_uv, iz, scanout_fraction);
+	vec4 colour;
 
-	// Sample the source with distorted and chromatic-aberration corrected samples.
-	vec4 colour = vec4(              //
-	    texture(source[iz], r_uv).r, //
-	    texture(source[iz], g_uv).g, //
-	    texture(source[iz], b_uv).b, //
-	    1);                          //
+	/*
+	 * A source that has far more texels than the target has pixels (an app
+	 * rendering at a high render scale) can't be read with one bilinear
+	 * sample per pixel, that looks at 2x2 texels and skips the rest, which
+	 * shimmers. The view is then sampled on a grid of positions inside
+	 * each target pixel and averaged: a box filter over the pixel's
+	 * footprint.
+	 *
+	 * The view has a grid that every pixel gets at least. A lens squeezes
+	 * the edge of the view into fewer pixels than the centre, so where the
+	 * view allows more than that, each pixel takes as many samples as the
+	 * source texels it covers ask for. With a grid of one and no more
+	 * allowed this is the one sample at the pixel centre it always was.
+	 */
+	int grid = ubo.sample_grid[iz];
+	int grid_max = ubo.sample_grid_max[iz];
+	vec2 centre = vec2(float(ix), float(iy)) + 0.5;
+	vec2 dx = vec2(0.0);
+	vec2 dy = vec2(0.0);
+
+	// The footprint sizes the grid, and places its samples.
+	if (grid_max > 1 || (k_do_overlay && ubo.overlay.x > 1)) {
+		footprint_uv(extent, centre, iz, dx, dy);
+	}
+	if (grid_max > grid) {
+		grid = clamp(int(ceil(footprint_texels(dx, dy, iz) / ubo.sample_grid_texels.x)), grid, grid_max);
+	}
+
+	// The other layers first: where they are opaque nothing of the source shows, and it is not read.
+	vec2 single_r_uv = vec2(0.0);
+	vec2 single_g_uv = vec2(0.0);
+	vec2 single_b_uv = vec2(0.0);
+	vec3 overlay_rgb = vec3(0.0);
+	vec3 overlay_alpha = vec3(0.0);
+	if (k_do_overlay) {
+		// The distortion at the centre of the pixel as one sample reads it, also for the source below.
+		vec2 dist_uv = position_to_uv(extent, ix, iy);
+
+		single_r_uv = texture(distortion[k_view_count * 0 + iz], dist_uv).xy;
+		single_g_uv = texture(distortion[k_view_count * 1 + iz], dist_uv).xy;
+		single_b_uv = texture(distortion[k_view_count * 2 + iz], dist_uv).xy;
+
+		read_overlay(extent, ix, iy, iz, dx, dy, single_r_uv, single_g_uv, single_b_uv, overlay_rgb, overlay_alpha);
+	}
+
+	if (k_do_overlay && overlay_alpha == vec3(1.0)) {
+		colour = vec4(0.0, 0.0, 0.0, 1);
+	} else if (grid <= 1) {
+		vec2 r_uv = single_r_uv;
+		vec2 g_uv = single_g_uv;
+		vec2 b_uv = single_b_uv;
+
+		if (!k_do_overlay) {
+			vec2 dist_uv = position_to_uv(extent, ix, iy);
+
+			r_uv = texture(distortion[k_view_count * 0 + iz], dist_uv).xy;
+			g_uv = texture(distortion[k_view_count * 1 + iz], dist_uv).xy;
+			b_uv = texture(distortion[k_view_count * 2 + iz], dist_uv).xy;
+		}
+
+		// Do any transformation needed.
+		r_uv = transform_uv(r_uv, iz);
+		g_uv = transform_uv(g_uv, iz);
+		b_uv = transform_uv(b_uv, iz);
+
+		vec4 inner;
+		vec4 bounds = source_bounds(iz, inner);
+
+		// Sample the source with distorted and chromatic-aberration corrected samples.
+		colour = vec4(                                    //
+		    source_channel(iz, r_uv, bounds, inner, 0), //
+		    source_channel(iz, g_uv, bounds, inner, 1), //
+		    source_channel(iz, b_uv, bounds, inner, 2), //
+		    1);                                           //
+	} else {
+		/*
+		 * The distortion and the timewarp are close to linear across one
+		 * target pixel, so they are worked out once, for the centre of
+		 * the pixel and for one pixel to the right and down, and the
+		 * samples are placed between those. That leaves one read of the
+		 * source per sample and channel as the only work that grows with
+		 * the grid.
+		 *
+		 * Putting every sample through the distortion and the timewarp
+		 * on its own takes a quarter to twice as long and puts the
+		 * samples in the same places, to a hundredth of a source texel,
+		 * when both read the distortion unrounded; read with the sampler
+		 * each sample is off by its own twentieth. tests/bench_supersample
+		 * has the comparison (--placement-check, the _precise methods).
+		 */
+		vec2 dist_uv = position_to_uv_sub(extent, centre);
+
+		vec2 r_uv = distortion_uv_unrounded(k_view_count * 0 + iz, dist_uv);
+		vec2 g_uv = distortion_uv_unrounded(k_view_count * 1 + iz, dist_uv);
+		vec2 b_uv = distortion_uv_unrounded(k_view_count * 2 + iz, dist_uv);
+
+		vec2 g_t = transform_uv(g_uv, iz);
+		vec2 tx = transform_uv(g_uv + dx, iz) - g_t;
+		vec2 ty = transform_uv(g_uv + dy, iz) - g_t;
+		vec2 r_t = transform_uv(r_uv, iz);
+		vec2 b_t = transform_uv(b_uv, iz);
+
+		const float step = 1.0 / float(grid);
+		vec3 sum = vec3(0.0);
+		vec4 inner;
+		vec4 bounds = source_bounds(iz, inner);
+
+		for (int sy = 0; sy < grid; sy++) {
+			for (int sx = 0; sx < grid; sx++) {
+				vec2 o = (vec2(float(sx), float(sy)) + 0.5) * step - 0.5;
+				vec2 d = tx * o.x + ty * o.y;
+
+				sum += vec3(                                       //
+				    source_channel(iz, r_t + d, bounds, inner, 0), //
+				    source_channel(iz, g_t + d, bounds, inner, 1), //
+				    source_channel(iz, b_t + d, bounds, inner, 2)); //
+			}
+		}
+
+		colour = vec4(sum * (step * step), 1);
+	}
+
+	if (k_do_overlay) {
+		colour.rgb = colour.rgb * (1.0 - overlay_alpha) + overlay_rgb;
+	}
 
 	// Output colour gain, on linear colour before the sRGB encoding. The
 	// branch is uniform for the whole dispatch, with a unity gain it's

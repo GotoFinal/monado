@@ -1789,6 +1789,32 @@ ipc_handle_system_set_display_color_gain(volatile struct ipc_client_state *_ics,
 }
 
 xrt_result_t
+ipc_handle_system_get_supersample_filter(volatile struct ipc_client_state *_ics, bool *out_enabled)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	return xrt_syscomp_get_supersample_filter(s->xsysc, out_enabled);
+}
+
+xrt_result_t
+ipc_handle_system_set_supersample_filter(volatile struct ipc_client_state *_ics, bool enabled)
+{
+	struct ipc_server *s = _ics->server;
+
+	if (s->xsysc == NULL) {
+		return XRT_ERROR_IPC_SYSTEM_NOT_CREATED;
+	}
+
+	IPC_DEBUG(s, "Supersample filter %s requested by client %u.", enabled ? "on" : "off", _ics->client_state.id);
+
+	return xrt_syscomp_set_supersample_filter(s->xsysc, enabled);
+}
+
+xrt_result_t
 ipc_handle_system_get_client_session_running_state(volatile struct ipc_client_state *_ics,
                                                    uint32_t client_id,
                                                    struct xrt_compositor_session_running_state *out_running_state)

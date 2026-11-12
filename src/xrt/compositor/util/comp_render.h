@@ -183,6 +183,20 @@ struct comp_render_dispatch_data
 	//! Fast path can be disabled for mirroing so needs to be an argument.
 	bool fast_path;
 
+	/*!
+	 * Which of the squash (scratch) images something reads after this
+	 * frame, a bit for each view: the left eye's for a screenshot, the
+	 * ones the debug window shows, all of them for the peek window.
+	 * Those then have to hold every layer. For the compute renderer this
+	 * does not change what goes to the display: it reads the app's
+	 * projection layer in the distortion wherever it can and keeps it out
+	 * of the scratch images, see @ref comp_render_cs_dispatch, and
+	 * squashes all layers into the wanted ones once more after that. The
+	 * others are left with what the display needed of them. Implies no
+	 * @ref fast_path, which has no scratch images.
+	 */
+	uint32_t scratch_view_mask;
+
 	//! Very often true, can be disabled for debugging.
 	bool do_timewarp;
 
@@ -638,8 +652,32 @@ comp_render_cs_add_target_view(struct comp_render_dispatch_data *data,
  * @param target_view
  * @param do_timewarp
  */
+/*!
+ * Switch the supersample filter of the compute renderer on or off: reading an
+ * app image that has far more texels than the view it goes into has pixels
+ * with several samples per pixel. Starts as XRT_COMPOSITOR_SUPERSAMPLE_FILTER
+ * says (on by default), takes effect from the next frame, safe to call from
+ * any thread. Process wide.
+ */
+void
+comp_render_set_supersample_filter(bool enabled);
+
+/*!
+ * Is the supersample filter on, see @ref comp_render_set_supersample_filter.
+ */
+bool
+comp_render_get_supersample_filter(void);
+
+/*!
+ * Dispatch the layer squasher for one view. @p run_index is which UBO and
+ * descriptor set of the renderer to use, one that nothing else recorded in
+ * this frame uses: the view index, or past the views for a second squash of
+ * the frame. @p region is the part of @p target_view to write, in pixels of
+ * the view, NULL for all of it.
+ */
 void
 comp_render_cs_layer(struct render_compute *render,
+                     uint32_t run_index,
                      uint32_t view_index,
                      const struct comp_layer *layers,
                      const uint32_t layer_count,
@@ -650,6 +688,7 @@ comp_render_cs_layer(struct render_compute *render,
                      VkImage target_image,
                      VkImageView target_image_view,
                      const struct render_viewport_data *target_view,
+                     const struct render_viewport_data *region,
                      bool do_timewarp);
 
 /*!
@@ -686,13 +725,65 @@ comp_render_cs_layers(struct render_compute *render,
                       VkImageLayout transition_to);
 
 /*!
+ * What @ref comp_render_cs_dispatch does with the layers of a frame.
+ *
+ * @ingroup comp_render
+ */
+enum comp_render_cs_route
+{
+	//! No layers: the target is cleared.
+	COMP_RENDER_CS_ROUTE_CLEAR,
+
+	//! One projection layer, an app alone: read by the distortion, what the fast path is.
+	COMP_RENDER_CS_ROUTE_DIRECT,
+
+	/*!
+	 * A projection layer with quad, cylinder or equirect layers above it,
+	 * an app and its overlays: the distortion reads the projection layer
+	 * as on the fast path, the other layers are squashed into the scratch
+	 * images and blended over it there. The app's image is resampled once
+	 * and not brought down to the size of the scratch images first. Only
+	 * the part of the scratch images that the other layers are in is
+	 * written and read, the rest of them holds nothing of this frame.
+	 */
+	COMP_RENDER_CS_ROUTE_OVERLAY,
+
+	/*!
+	 * Everything else, frames the distortion can not read the bottom layer
+	 * of by itself: all layers squashed into the scratch images, which
+	 * the distortion reads. No projection layer at the bottom (overlays
+	 * without an app), more than one, or one with a chroma key, a colour
+	 * scale or bias, or an alpha that is still to be multiplied in.
+	 */
+	COMP_RENDER_CS_ROUTE_SQUASH,
+};
+
+/*!
+ * The route @ref comp_render_cs_dispatch takes for these layers. It follows
+ * from the layers alone: who else wants to look at the frame, a mirror or a
+ * screenshot, does not change how the app's image gets to the display, see
+ * @ref comp_render_dispatch_data::scratch_view_mask.
+ *
+ * @param[in] layers Layers to render.
+ * @param[in] layer_count Number of elements in @p layers array.
+ * @param[in] d Common render dispatch data, for
+ *            @ref comp_render_dispatch_data::fast_path.
+ */
+enum comp_render_cs_route
+comp_render_cs_get_route(const struct comp_layer *layers,
+                         const uint32_t layer_count,
+                         const struct comp_render_dispatch_data *d);
+
+/*!
  * Write commands to @p render to do a full composition with distortion.
  *
  * Helper function that takes a set of layers, new device poses, a scratch
  * images and writes the needed commands to the @ref render_compute to do a full
  * composition with distortion. The scratch images are optionally used to squash
- * layers should it not be possible to do a fast_path. Will insert barriers to
- * change the scratch images and target images to the needed layout.
+ * layers, all of them or all but the app's projection layer, see
+ * @ref comp_render_cs_route, and hold all of them afterwards if
+ * @ref comp_render_dispatch_data::scratch_view_mask says so. Will insert
+ * barriers to change the scratch images and target images to the needed layout.
  *
  *
  * Expected layouts:

@@ -1476,6 +1476,21 @@ struct xrt_compositor
 	 */
 	xrt_result_t (*get_gpu_memory_info)(struct xrt_compositor *xc, struct xrt_gpu_memory_info *out_info);
 
+	/*!
+	 * Optional: switch the supersample filter on or off. With it the
+	 * compositor reads an app image that has far more texels than the
+	 * view has pixels (a high render scale) with several samples per
+	 * pixel, where a single one would shimmer. Must be safe to call from
+	 * any thread, takes effect from the next composited frame.
+	 */
+	xrt_result_t (*set_supersample_filter)(struct xrt_compositor *xc, bool enabled);
+
+	/*!
+	 * Optional: is the supersample filter on, see
+	 * @ref xrt_compositor::set_supersample_filter.
+	 */
+	xrt_result_t (*get_supersample_filter)(struct xrt_compositor *xc, bool *out_enabled);
+
 	/*! @} */
 
 	/*!
@@ -2033,6 +2048,42 @@ xrt_comp_get_gpu_memory_info(struct xrt_compositor *xc, struct xrt_gpu_memory_in
 	}
 
 	return xc->get_gpu_memory_info(xc, out_info);
+}
+
+/*!
+ * @copydoc xrt_compositor::set_supersample_filter
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the compositor does not implement it.
+ *
+ * @public @memberof xrt_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_comp_set_supersample_filter(struct xrt_compositor *xc, bool enabled)
+{
+	if (xc->set_supersample_filter == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xc->set_supersample_filter(xc, enabled);
+}
+
+/*!
+ * @copydoc xrt_compositor::get_supersample_filter
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the compositor does not implement it.
+ *
+ * @public @memberof xrt_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_comp_get_supersample_filter(struct xrt_compositor *xc, bool *out_enabled)
+{
+	if (xc->get_supersample_filter == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xc->get_supersample_filter(xc, out_enabled);
 }
 
 /*!
@@ -2660,6 +2711,18 @@ struct xrt_system_compositor
 	 */
 	xrt_result_t (*get_gpu_memory_info)(struct xrt_system_compositor *xsc, struct xrt_gpu_memory_info *out_info);
 
+	/*!
+	 * Optional: switch the supersample filter of the whole system on or
+	 * off, see @ref xrt_compositor::set_supersample_filter. Safe to call
+	 * from any thread.
+	 */
+	xrt_result_t (*set_supersample_filter)(struct xrt_system_compositor *xsc, bool enabled);
+
+	/*!
+	 * Optional: is the supersample filter on, see
+	 * @ref xrt_compositor::get_supersample_filter.
+	 */
+	xrt_result_t (*get_supersample_filter)(struct xrt_system_compositor *xsc, bool *out_enabled);
 };
 
 /*!
@@ -2949,6 +3012,42 @@ xrt_syscomp_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct xrt_gp
 	}
 
 	return xsc->get_gpu_memory_info(xsc, out_info);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::set_supersample_filter
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_set_supersample_filter(struct xrt_system_compositor *xsc, bool enabled)
+{
+	if (xsc->set_supersample_filter == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->set_supersample_filter(xsc, enabled);
+}
+
+/*!
+ * @copydoc xrt_system_compositor::get_supersample_filter
+ *
+ * Helper for calling through the function pointer, returns
+ * @ref XRT_ERROR_NOT_IMPLEMENTED if the system compositor does not implement it.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_get_supersample_filter(struct xrt_system_compositor *xsc, bool *out_enabled)
+{
+	if (xsc->get_supersample_filter == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	return xsc->get_supersample_filter(xsc, out_enabled);
 }
 
 

@@ -271,7 +271,7 @@ struct Fixture
 	 * the UNORM storage target and read the target back.
 	 */
 	std::vector<Pixel>
-	run(const xrt_colour_rgb_f32 *gain, bool timewarp)
+	run(const xrt_colour_rgb_f32 *gain, bool timewarp, const render_sample_grid *sample_grid = nullptr)
 	{
 		render_compute rc{};
 		REQUIRE(render_compute_init(&rc, &r));
@@ -293,10 +293,12 @@ struct Fixture
 			xrt_pose poses[XRT_MAX_VIEWS] = {XRT_POSE_IDENTITY, XRT_POSE_IDENTITY};
 			render_compute_projection_timewarp(&rc, samplers, views, rects, poses, parts.distortion.fov,
 			                                   poses, poses, dst_image, dst_view,
-			                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, viewports, gain);
+			                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, viewports, gain,
+			                                   sample_grid, nullptr);
 		} else {
 			render_compute_projection_no_timewarp(&rc, samplers, views, rects, dst_image, dst_view,
-			                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, viewports, gain);
+			                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, viewports, gain,
+			                                      sample_grid, nullptr);
 		}
 
 		record_readback(cmd, dst_image, VK_ACCESS_SHADER_WRITE_BIT);
@@ -442,5 +444,53 @@ TEST_CASE("distortion colour gain")
 
 		// Going back to unity restores the original output exactly.
 		CHECK(same_bytes(run(&unity), none));
+	}
+}
+
+TEST_CASE("distortion sample grid")
+{
+	Fixture f;
+	if (!f.init()) {
+		SKIP("Vulkan device unavailable on this runner");
+	}
+
+	for (int i = 0; i < 2; i++) {
+		bool timewarp = i != 0;
+		INFO("timewarp: " << timewarp);
+
+		const std::vector<Pixel> none = f.run(nullptr, timewarp);
+
+		// A grid of one is the plain single sample, not a bit different.
+		const render_sample_grid one = {{1, 1}, {1, 1}, 1.6f};
+		CHECK(same_bytes(f.run(nullptr, timewarp, &one), none));
+
+		// Averaging several samples of a source of one colour gives that colour, on both views.
+		Pixel expected = {linear_to_srgb_u8(kSourceLinear[0]), linear_to_srgb_u8(kSourceLinear[1]),
+		                  linear_to_srgb_u8(kSourceLinear[2]), 255};
+		for (uint32_t grid = 2; grid <= RENDER_MAX_SAMPLE_GRID; grid++) {
+			INFO("grid: " << grid);
+			const render_sample_grid grids = {{grid, grid}, {grid, grid}, 1.6f};
+			require_uniform(f.run(nullptr, timewarp, &grids), expected, 1);
+		}
+
+		// Out of range grids are clamped, and each view has its own.
+		const render_sample_grid odd = {{0, 9}, {0, 9}, 1.6f};
+		require_uniform(f.run(nullptr, timewarp, &odd), expected, 1);
+
+		// A grid sized per pixel, from one sample to the most, also with a nonsense texel count.
+		const render_sample_grid per_pixel = {{1, 2}, {RENDER_MAX_SAMPLE_GRID, 9}, 1.6f};
+		require_uniform(f.run(nullptr, timewarp, &per_pixel), expected, 1);
+		const render_sample_grid per_pixel_zero = {{1, 1}, {RENDER_MAX_SAMPLE_GRID, RENDER_MAX_SAMPLE_GRID}, 0.0f};
+		require_uniform(f.run(nullptr, timewarp, &per_pixel_zero), expected, 1);
+
+		// A most that is below the fewest is the fewest.
+		const render_sample_grid below = {{1, 1}, {0, 0}, 1.6f};
+		CHECK(same_bytes(f.run(nullptr, timewarp, &below), none));
+
+		// The colour gain still applies to the averaged colour.
+		xrt_colour_rgb_f32 tint = {0.5f, 1.0f, 0.0f};
+		const render_sample_grid two = {{2, 2}, {RENDER_MAX_SAMPLE_GRID, RENDER_MAX_SAMPLE_GRID}, 1.6f};
+		Pixel expected_tint = {linear_to_srgb_u8(kSourceLinear[0] * 0.5f), expected.g, 0, 255};
+		require_uniform(f.run(&tint, timewarp, &two), expected_tint, 1);
 	}
 }

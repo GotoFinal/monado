@@ -1262,6 +1262,24 @@ comp_renderer_draw(struct comp_renderer *r)
 	    fast_path,        //
 	    &c->scratch);     //
 
+	/*
+	 * The mirror, the peek window and a screenshot read the scratch images
+	 * after the frame, so they need every layer in them, and so does the
+	 * debug GUI, which shows them. The compute renderer still takes the
+	 * app's image to the display by the distortion alone, and squashes for
+	 * them on top: the left eye for the mirror and a screenshot, the eyes
+	 * the debug window says it shows, both for the peek window, which can
+	 * show either, and for the debug switch.
+	 */
+	const uint32_t all_views = (1u << view_count) - 1;
+	uint32_t scratch_view_mask = c->debug.mirror_view_mask & all_views;
+	if (c->peek != NULL || c->debug.disable_fast_path) {
+		scratch_view_mask = all_views;
+	} else if (take_shot || c->mirroring_to_debug_gui) {
+		scratch_view_mask |= 1;
+	}
+	frame_state.data.scratch_view_mask = scratch_view_mask;
+
 	// Picked up once per frame, applied by the distortion shaders only.
 	frame_state.data.color_gain = comp_compositor_get_color_gain(c);
 

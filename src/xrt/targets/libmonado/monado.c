@@ -1285,3 +1285,41 @@ mnd_root_get_display_color_gain(mnd_root_t *root, float *out_r, float *out_g, fl
 
 	return MND_SUCCESS;
 }
+
+mnd_result_t
+mnd_root_set_supersample_filter(mnd_root_t *root, bool enabled)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t xret = ipc_call_system_set_supersample_filter(&root->ipc_c, enabled);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+		PE("The compositor has no supersample filter.\n");
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to set the supersample filter (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_supersample_filter(mnd_root_t *root, bool *out_enabled)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_enabled);
+
+	bool enabled = false;
+	xrt_result_t xret = ipc_call_system_get_supersample_filter(&root->ipc_c, &enabled);
+	switch (xret) {
+	case XRT_SUCCESS: break;
+	case XRT_ERROR_NOT_IMPLEMENTED:
+		PE("The compositor has no supersample filter.\n");
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to get the supersample filter (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_enabled = enabled;
+
+	return MND_SUCCESS;
+}

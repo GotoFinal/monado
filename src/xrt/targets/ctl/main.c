@@ -50,6 +50,7 @@ typedef enum op_mode
 	MODE_FPS_DIVISOR_CLIENT,
 	MODE_GET_COLOR_GAIN,
 	MODE_SET_COLOR_GAIN,
+	MODE_SUPERSAMPLE_FILTER,
 	MODE_SET_COLOR_TEMP,
 } op_mode_t;
 
@@ -168,6 +169,13 @@ get_mode(struct ipc_connection *ipc_c)
 	if (r == XRT_SUCCESS) {
 		P("\nDisplay:\n");
 		P("\tcolor gain: %.4f,%.4f,%.4f\n", gain.r, gain.g, gain.b);
+	}
+
+	// Same for the supersample filter.
+	bool filter = false;
+	r = ipc_call_system_get_supersample_filter(ipc_c, &filter);
+	if (r == XRT_SUCCESS) {
+		P("\tsupersample filter: %s\n", filter ? "on" : "off");
 	}
 
 	return 0;
@@ -704,6 +712,48 @@ get_color_gain(struct ipc_connection *ipc_c)
 	return 0;
 }
 
+/*!
+ * Switch the supersample filter on or off, or print it without a value.
+ */
+int
+supersample_filter(struct ipc_connection *ipc_c, const char *value)
+{
+	xrt_result_t r;
+
+	if (value != NULL) {
+		bool enable = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
+		if (!enable && strcmp(value, "off") != 0 && strcmp(value, "0") != 0) {
+			PE("--supersample-filter takes on or off.\n");
+			return 1;
+		}
+
+		r = ipc_call_system_set_supersample_filter(ipc_c, enable);
+		if (r == XRT_ERROR_NOT_IMPLEMENTED) {
+			PE("The compositor has no supersample filter.\n");
+			return 1;
+		}
+		if (r != XRT_SUCCESS) {
+			PE("Failed to set the supersample filter (%d).\n", r);
+			return 1;
+		}
+	}
+
+	bool enabled = false;
+	r = ipc_call_system_get_supersample_filter(ipc_c, &enabled);
+	if (r == XRT_ERROR_NOT_IMPLEMENTED) {
+		PE("The compositor has no supersample filter.\n");
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get the supersample filter (%d).\n", r);
+		return 1;
+	}
+
+	P("Supersample filter %s.\n", enabled ? "on" : "off");
+
+	return 0;
+}
+
 int
 set_color_gain(struct ipc_connection *ipc_c, const char *value)
 {
@@ -824,6 +874,7 @@ enum LongOptions
 	OPTION_FPS_DIVISOR_CLIENT,
 	OPTION_GET_COLOR_GAIN,
 	OPTION_COLOR_GAIN,
+	OPTION_SUPERSAMPLE_FILTER,
 	OPTION_COLOR_TEMP,
 };
 
@@ -860,6 +911,7 @@ main(int argc, char *argv[])
 	    {"fps-divisor-client", required_argument, NULL, OPTION_FPS_DIVISOR_CLIENT},
 	    {"get-color-gain", no_argument, NULL, OPTION_GET_COLOR_GAIN},
 	    {"color-gain", required_argument, NULL, OPTION_COLOR_GAIN},
+	    {"supersample-filter", optional_argument, NULL, OPTION_SUPERSAMPLE_FILTER},
 	    {"color-temp", required_argument, NULL, OPTION_COLOR_TEMP},
 	    {NULL, 0, NULL, 0},
 	};
@@ -938,6 +990,11 @@ main(int argc, char *argv[])
 			break;
 		}
 		case OPTION_GET_COLOR_GAIN: op_mode = MODE_GET_COLOR_GAIN; break;
+		case OPTION_SUPERSAMPLE_FILTER: {
+			value = optarg;
+			op_mode = MODE_SUPERSAMPLE_FILTER;
+			break;
+		}
 		case OPTION_COLOR_GAIN: {
 			value = optarg;
 			op_mode = MODE_SET_COLOR_GAIN;
@@ -991,6 +1048,8 @@ main(int argc, char *argv[])
 				   "(each 0-1, 1,1,1 = none)\n");
 				PE("    --color-temp <kelvin>: Set the display color gain from a color temperature "
 				   "(1000-10000, 6600 = none)\n");
+				PE("    --supersample-filter[=on|off]: Smooth app images rendered above 100%% render "
+				   "scale (no value: print it)\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -1048,6 +1107,7 @@ main(int argc, char *argv[])
 	case MODE_FPS_DIVISOR_CLIENT: exit(fps_divisor_client(&ipc_c, s_val, value)); break;
 	case MODE_GET_COLOR_GAIN: exit(get_color_gain(&ipc_c)); break;
 	case MODE_SET_COLOR_GAIN: exit(set_color_gain(&ipc_c, value)); break;
+	case MODE_SUPERSAMPLE_FILTER: exit(supersample_filter(&ipc_c, value)); break;
 	case MODE_SET_COLOR_TEMP: exit(set_color_temp(&ipc_c, value)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}

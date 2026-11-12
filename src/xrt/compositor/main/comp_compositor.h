@@ -178,6 +178,13 @@ struct comp_compositor
 
 		//! Should the fast path be disabled.
 		bool disable_fast_path;
+
+		/*!
+		 * The views a debug window shows, a bit for each: their
+		 * scratch images are filled with the whole picture of every
+		 * frame. Set by that window, zero when it shows none.
+		 */
+		uint32_t mirror_view_mask;
 	} debug;
 
 	//! If true, part of the compositor startup will be delayed until a session is started

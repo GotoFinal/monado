@@ -21,6 +21,12 @@ struct layer_data
 	uint unpremultiplied_alpha;
 	uint inverted_alpha;
 	uint advanced_blending;
+
+	// Projection layers: samples per target pixel and axis, see do_projection_filtered.
+	uint sample_grid;
+	uint _padding0;
+	uint _padding1;
+	uint _padding2;
 };
 
 struct advanced_blend_info
@@ -121,6 +127,9 @@ layout(set = 0, binding = 3, std140) uniform restrict Config
 {
 	ivec4 view;
 	ivec4 layer_count;
+
+	// The part of the view to write, in pixels of it: xy the first, zw how many.
+	ivec4 region;
 
 	vec4 pre_transform;
 	Layer layers[RENDER_MAX_LAYERS];
@@ -486,6 +495,37 @@ vec4 do_projection(vec2 view_uv, uint layer, out bool covered)
 	return do_projection_uv(view_uv, layer, uv, covered);
 }
 
+/*
+ * A projection layer with far more texels than the target view has pixels
+ * (an app rendering at a high render scale) is read on a grid of positions
+ * inside the target pixel and averaged, one bilinear sample would skip
+ * texels. The layer says its grid size per axis, each by its own size
+ * against the view, zero or one for the plain single sample.
+ */
+vec4 do_projection_filtered(vec2 view_uv, uint layer, out bool covered)
+{
+	int grid = int(LAYER.layer_data.sample_grid);
+	if (grid <= 1) {
+		return do_projection(view_uv, layer, covered);
+	}
+
+	const vec2 pixel_size = vec2(1.0 / float(ubo.view.z), 1.0 / float(ubo.view.w));
+	const float step = 1.0 / float(grid);
+	vec4 sum = vec4(0.0);
+	covered = false;
+
+	for (int sy = 0; sy < grid; sy++) {
+		for (int sx = 0; sx < grid; sx++) {
+			vec2 sub = (vec2(float(sx), float(sy)) + 0.5) * step - 0.5;
+			bool sample_covered = false;
+			sum += do_projection(view_uv + sub * pixel_size, layer, sample_covered);
+			covered = covered || sample_covered;
+		}
+	}
+
+	return sum * (step * step);
+}
+
 vec3 get_direction(vec2 uv)
 {
 	// Skip the DIM/STRETCH/OFFSET stuff and go directly to values
@@ -637,7 +677,7 @@ vec4 do_layers(vec2 view_uv)
 			rgba.a = invert_alpha(rgba.a, layer);
 			break;
 		case LAYER_COMP_TYPE_PROJECTION:
-			rgba = do_projection(view_uv, layer, covered);
+			rgba = do_projection_filtered(view_uv, layer, covered);
 			rgba.a = invert_alpha(rgba.a, layer);
 			rgba = apply_chroma_key(rgba, layer);
 			break;
@@ -699,11 +739,16 @@ vec4 do_layers(vec2 view_uv)
 
 void main()
 {
-	uint ix = gl_GlobalInvocationID.x;
-	uint iy = gl_GlobalInvocationID.y;
-
 	ivec2 offset = ivec2(ubo.view.xy);
 	ivec2 extent = ivec2(ubo.view.zw);
+
+	// Only the region is dispatched for, all of the view unless there is nothing in the rest of it.
+	if (gl_GlobalInvocationID.x >= ubo.region.z || gl_GlobalInvocationID.y >= ubo.region.w) {
+		return;
+	}
+
+	uint ix = gl_GlobalInvocationID.x + uint(ubo.region.x);
+	uint iy = gl_GlobalInvocationID.y + uint(ubo.region.y);
 
 	if (ix >= extent.x || iy >= extent.y) {
 		return;

@@ -17,6 +17,19 @@
 
 #include "render/render_interface.h"
 
+#include "util/u_debug.h"
+
+#include <stdio.h>
+
+/*
+ * A file name to write the distortion of every view to as it is filled in,
+ * with "-<view>.bin" added: the image dimension (uint32), the field of view
+ * (four floats, left right up down) and then per texel, row by row, the UV of
+ * red, green and blue (six floats). tests/bench_supersample reads it with
+ * --lens, to run with the lens of a real headset.
+ */
+DEBUG_GET_ONCE_OPTION(distortion_dump, "XRT_RENDER_DISTORTION_DUMP", NULL)
+
 
 /*
  *
@@ -265,6 +278,32 @@ create_and_fill_in_distortion_buffer_for_view(struct vk_bundle *vk,
 			r->pixels[row][col] = result.r;
 			g->pixels[row][col] = result.g;
 			b->pixels[row][col] = result.b;
+		}
+	}
+
+	const char *dump = debug_get_option_distortion_dump();
+	if (dump != NULL) {
+		char path[1024];
+		snprintf(path, sizeof(path), "%s-%u.bin", dump, view);
+
+		FILE *f = fopen(path, "wb");
+		if (f != NULL) {
+			const uint32_t dim = RENDER_DISTORTION_IMAGE_DIMENSIONS;
+			const struct xrt_fov fov = xdev->hmd->distortion.fov[view];
+			const float fov_values[4] = {fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down};
+
+			fwrite(&dim, sizeof(dim), 1, f);
+			fwrite(fov_values, sizeof(fov_values), 1, f);
+			for (int row = 0; row < RENDER_DISTORTION_IMAGE_DIMENSIONS; row++) {
+				for (int col = 0; col < RENDER_DISTORTION_IMAGE_DIMENSIONS; col++) {
+					const float uv[6] = {
+					    r->pixels[row][col].x, r->pixels[row][col].y, g->pixels[row][col].x,
+					    g->pixels[row][col].y, b->pixels[row][col].x, b->pixels[row][col].y,
+					};
+					fwrite(uv, sizeof(uv), 1, f);
+				}
+			}
+			fclose(f);
 		}
 	}
 

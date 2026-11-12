@@ -79,14 +79,23 @@ extern "C" {
 #define RENDER_MAX_IMAGES_SIZE (RENDER_MAX_LAYERS * RENDER_CS_MAX_SAMPLERS_PER_VIEW)
 
 /*!
+ * How many times the layer shader can run for each view in a frame: once for
+ * what the display needs, and once more to fill the scratch images with every
+ * layer for a mirror or a screenshot. Each run has its own UBO and descriptor
+ * set, they are written when the commands are recorded and read when they
+ * run.
+ */
+#define RENDER_LAYER_COMPOSITIONS (2)
+
+/*!
  * Maximum number of times that the layer squasher shader can run per
  * @ref render_compute. Since you run the layer squasher shader once per view
  * this is essentially the same as number of views. But if you were to do
  * two or more different compositions it is not the maximum number of views per
  * composition (which is this number divided by number of composition).
  */
-#define RENDER_MAX_LAYER_RUNS_SIZE (XRT_MAX_VIEWS)
-#define RENDER_MAX_LAYER_RUNS_COUNT(RENDER_RESOURCES) (RENDER_RESOURCES->view_count)
+#define RENDER_MAX_LAYER_RUNS_SIZE (XRT_MAX_VIEWS * RENDER_LAYER_COMPOSITIONS)
+#define RENDER_MAX_LAYER_RUNS_COUNT(RENDER_RESOURCES) (RENDER_RESOURCES->view_count * RENDER_LAYER_COMPOSITIONS)
 
 //! Distortion image dimension in pixels
 #define RENDER_DISTORTION_IMAGE_DIMENSIONS (128)
@@ -511,6 +520,9 @@ struct render_resources
 		//! Uniform data binding.
 		uint32_t ubo_binding;
 
+		//! The images the distortion blends over the source, see @ref render_compute_overlay.
+		uint32_t overlay_binding;
+
 		struct
 		{
 			//! Descriptor set layout for compute.
@@ -548,6 +560,10 @@ struct render_resources
 
 			//! Cached timewarp variant from @ref pipeline_cache.
 			VkPipeline timewarp_pipeline;
+
+			//! Cached variants that blend the overlay images over the source, see @ref render_compute_overlay.
+			VkPipeline overlay_pipeline;
+			VkPipeline overlay_timewarp_pipeline;
 
 			//! Get-or-create cache for distortion.comp specialization variants.
 			struct render_distortion_pipeline_cache *pipeline_cache;
@@ -1276,6 +1292,13 @@ struct render_compute_layer_ubo_data
 		uint32_t padding2;
 	} layer_count;
 
+	/*!
+	 * The part of @ref view that is written, in pixels of the view: the
+	 * whole of it, or less when the layers are known to be nowhere else
+	 * and nothing reads the rest.
+	 */
+	struct render_viewport_data region;
+
 	struct xrt_normalized_rect pre_transform;
 
 	struct
@@ -1293,6 +1316,16 @@ struct render_compute_layer_ubo_data
 			uint32_t unpremultiplied_alpha;
 			uint32_t inverted_alpha;
 			uint32_t advanced_blending;
+
+			/*!
+			 * Projection layers: samples per target pixel and axis,
+			 * one or zero for the plain single sample. For a layer
+			 * with far more texels than the view has pixels.
+			 */
+			uint32_t sample_grid;
+			uint32_t _padding0;
+			uint32_t _padding1;
+			uint32_t _padding2;
 		} layer_data;
 
 		//! Advanced blend factors.
@@ -1385,6 +1418,12 @@ struct render_compute_layer_ubo_data
 };
 
 /*!
+ * The most rects per view that say where an overlay image has anything in it,
+ * see @ref render_compute_overlay. Has to match distortion.comp.
+ */
+#define RENDER_MAX_OVERLAY_RECTS (4)
+
+/*!
  * UBO data that is sent to the compute distortion shaders.
  *
  * @relates render_compute
@@ -1399,6 +1438,125 @@ struct render_compute_distortion_ubo_data
 
 	//! Final output colour gain, not used by the clear shader.
 	struct render_color_gain_data color_gain;
+
+	/*!
+	 * Per view: the fewest samples per target pixel and axis the
+	 * distortion shader takes of the source, one for the plain single
+	 * sample. An ivec4 in the shader, not used by the clear shader.
+	 */
+	int32_t sample_grid[4];
+
+	/*!
+	 * Per view: the most samples per target pixel and axis. Where larger
+	 * than the fewest, the shader sizes the grid for every pixel.
+	 */
+	int32_t sample_grid_max[4];
+
+	/*!
+	 * First value: source texels per axis one sample is good for, when
+	 * sizing per pixel. The others are not used.
+	 */
+	float sample_grid_texels[4];
+
+	/*!
+	 * The overlay images, see @ref render_compute_overlay. First value:
+	 * the most samples per target pixel and axis they are read with, then
+	 * for each of the two views how many of @ref overlay_rects it has. An
+	 * ivec4 in the shader, only read by the overlay variants of it.
+	 */
+	int32_t overlay[4];
+
+	//! Per view: as @ref post_transforms, for the overlay image.
+	struct xrt_normalized_rect overlay_post_transforms[XRT_MAX_VIEWS];
+
+	//! Per view: as @ref transform_timewarp_scanout_begin, for the overlay image.
+	struct xrt_matrix_4x4 overlay_timewarp_scanout_begin[XRT_MAX_VIEWS];
+
+	//! Per view: as @ref transform_timewarp_scanout_end, for the overlay image.
+	struct xrt_matrix_4x4 overlay_timewarp_scanout_end[XRT_MAX_VIEWS];
+
+	//! Per view: the rects of @ref render_compute_overlay, in the UV of the image as x and y of two corners.
+	float overlay_rects[XRT_MAX_VIEWS][RENDER_MAX_OVERLAY_RECTS][4];
+
+	//! Per view: the bounds of @ref render_compute_overlay, in the UV of the image as x and y of two corners.
+	float overlay_bounds[XRT_MAX_VIEWS][4];
+};
+
+//! Most samples per target pixel and axis the distortion and layer shaders are asked for.
+#define RENDER_MAX_SAMPLE_GRID (4)
+
+/*!
+ * How many samples of the source the distortion shader takes for a target
+ * pixel, for sources with more texels than the view has pixels.
+ *
+ * @relates render_compute
+ */
+struct render_sample_grid
+{
+	//! Per view: the fewest samples per target pixel and axis, 1 to @ref RENDER_MAX_SAMPLE_GRID.
+	uint32_t min[XRT_MAX_VIEWS];
+
+	/*!
+	 * Per view: the most. Where it is larger than the fewest, the grid
+	 * is sized for every target pixel by the source texels it covers: a
+	 * lens squeezes the edge of the view more than its centre.
+	 */
+	uint32_t max[XRT_MAX_VIEWS];
+
+	//! Source texels per axis that one sample is good for, for sizing the grid of a pixel.
+	float texels_per_sample;
+};
+
+/*!
+ * A second image per view for the distortion shader to blend over the source:
+ * the layers above the app's projection layer, squashed into one image with
+ * premultiplied alpha for the pose at the start of scanout. With it the
+ * distortion reads the app's image itself, with its own sample grid and the
+ * whole timewarp, instead of an image the app's layer was squashed into as
+ * well. The overlay image only gets the timewarp over the scanout, as in
+ * @ref render_compute_projection_scanout_compensation, and is read with one
+ * sample per target pixel, or with as many as the texels a pixel covers ask
+ * for where @p max_grid allows it.
+ *
+ * @relates render_compute
+ */
+struct render_compute_overlay
+{
+	VkSampler samplers[XRT_MAX_VIEWS];
+	VkImageView image_views[XRT_MAX_VIEWS];
+
+	//! The part of each image that is the view.
+	struct xrt_normalized_rect norm_rects[XRT_MAX_VIEWS];
+
+	//! The fov the images were squashed with.
+	struct xrt_fov fovs[XRT_MAX_VIEWS];
+
+	//! The poses they were squashed for, and the poses at the end of scanout. Not read without timewarp.
+	struct xrt_pose new_poses_scanout_begin[XRT_MAX_VIEWS];
+	struct xrt_pose new_poses_scanout_end[XRT_MAX_VIEWS];
+
+	//! The most samples per target pixel and axis, 1 to @ref RENDER_MAX_SAMPLE_GRID.
+	uint32_t max_grid;
+
+	/*!
+	 * Per view: the rects, in the UV of the view, outside of which the
+	 * image is empty and is not read. They have to reach a texel and a
+	 * half further than what is in the image, for the bilinear samples.
+	 */
+	struct xrt_normalized_rect rects[XRT_MAX_VIEWS][RENDER_MAX_OVERLAY_RECTS];
+
+	//! Per view: how many of @ref rects there are, none for an image that is empty.
+	uint32_t rect_counts[XRT_MAX_VIEWS];
+
+	/*!
+	 * Per view: no sample is taken outside of this part of the view, in
+	 * its UV, one from further out reads the nearest place inside. For an
+	 * image that only has the texels around @ref rects written, the rest
+	 * left as it was: this is the written part without its outermost
+	 * texels, which have to be empty. Where it reaches past the view
+	 * nothing is held back.
+	 */
+	struct xrt_normalized_rect bounds[XRT_MAX_VIEWS];
 };
 
 /*!
@@ -1461,7 +1619,10 @@ render_compute_layers(struct render_compute *render,
 /*!
  * The @p color_gain argument of the projection (distortion) functions below is
  * the final output colour gain, see @ref render_color_gain_data, it may be NULL
- * for no gain.
+ * for no gain. @p sample_grid is how many samples per target pixel to take of
+ * the source, see @ref render_sample_grid, it may be NULL for the plain single
+ * sample. @p overlay is a second image per view to blend over the source, see
+ * @ref render_compute_overlay, it may be NULL for none.
  *
  * @public @memberof render_compute
  */
@@ -1478,7 +1639,9 @@ render_compute_projection_timewarp(struct render_compute *render,
                                    VkImageView target_image_view,
                                    VkImageLayout target_final_layout,
                                    const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                   const struct xrt_colour_rgb_f32 *color_gain);
+                                   const struct xrt_colour_rgb_f32 *color_gain,
+                                   const struct render_sample_grid *sample_grid,
+                                   const struct render_compute_overlay *overlay);
 
 /*!
  * @public @memberof render_compute
@@ -1495,7 +1658,8 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
                                                VkImageView target_image_view,
                                                VkImageLayout target_final_layout,
                                                const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                               const struct xrt_colour_rgb_f32 *color_gain);
+                                               const struct xrt_colour_rgb_f32 *color_gain,
+                                               const struct render_sample_grid *sample_grid);
 
 /*!
  * @public @memberof render_compute
@@ -1509,7 +1673,9 @@ render_compute_projection_no_timewarp(struct render_compute *render,
                                       VkImageView target_image_view,
                                       VkImageLayout target_final_layout,
                                       const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                      const struct xrt_colour_rgb_f32 *color_gain);
+                                      const struct xrt_colour_rgb_f32 *color_gain,
+                                      const struct render_sample_grid *sample_grid,
+                                      const struct render_compute_overlay *overlay);
 
 /*!
  * @public @memberof render_compute

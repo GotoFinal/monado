@@ -255,12 +255,13 @@ create_compute_distortion_descriptor_set_layout(struct vk_bundle *vk,
                                                 uint32_t distortion_binding,
                                                 uint32_t target_binding,
                                                 uint32_t ubo_binding,
+                                                uint32_t overlay_binding,
                                                 uint32_t view_count,
                                                 VkDescriptorSetLayout *out_descriptor_set_layout)
 {
 	VkResult ret;
 
-	VkDescriptorSetLayoutBinding set_layout_bindings[4] = {
+	VkDescriptorSetLayoutBinding set_layout_bindings[5] = {
 	    {
 	        .binding = src_binding,
 	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -283,6 +284,12 @@ create_compute_distortion_descriptor_set_layout(struct vk_bundle *vk,
 	        .binding = ubo_binding,
 	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 	        .descriptorCount = 1,
+	        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+	    },
+	    {
+	        .binding = overlay_binding,
+	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	        .descriptorCount = view_count,
 	        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
 	    },
 	};
@@ -380,6 +387,7 @@ render_resources_init(struct render_resources *r,
 	r->compute.distortion_binding = 1;
 	r->compute.target_binding = 2;
 	r->compute.ubo_binding = 3;
+	r->compute.overlay_binding = 4;
 
 	r->compute.layer.image_array_size =
 	    MIN(vk->limits.max_per_stage_descriptor_sampled_images, RENDER_MAX_IMAGES_SIZE);
@@ -757,7 +765,7 @@ render_resources_init(struct render_resources *r,
 
 	size_t layer_ubo_size = sizeof(struct render_compute_layer_ubo_data);
 
-	for (uint32_t i = 0; i < r->view_count; i++) {
+	for (uint32_t i = 0; i < RENDER_MAX_LAYER_RUNS_COUNT(r); i++) {
 		ret = render_buffer_init(      //
 		    vk,                        // vk_bundle
 		    &r->compute.layer.ubos[i], // buffer
@@ -784,6 +792,7 @@ render_resources_init(struct render_resources *r,
 	    r->compute.distortion_binding,                     // distortion_binding,
 	    r->compute.target_binding,                         // target_binding,
 	    r->compute.ubo_binding,                            // ubo_binding,
+	    r->compute.overlay_binding,                        // overlay_binding,
 	    r->view_count,                                     // view_count
 	    &r->compute.distortion.descriptor_set_layout);     // out_descriptor_set_layout
 	VK_CHK_WITH_RET(ret, "create_compute_distortion_descriptor_set_layout", false);
@@ -811,9 +820,12 @@ render_resources_init(struct render_resources *r,
 	    r->pipeline_cache);                       //
 	XVK_CHK_WITH_RET(xret, "render_distortion_pipeline_cache_init", false);
 
+	// Without and with timewarp, and the same two with the overlay images blended over the source.
 	const struct render_distortion_spec distortion_variants[] = {
-	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_FALSE, r->view_count),
-	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_TRUE, r->view_count),
+	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_FALSE, r->view_count, VK_FALSE),
+	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_TRUE, r->view_count, VK_FALSE),
+	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_FALSE, r->view_count, VK_TRUE),
+	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_TRUE, r->view_count, VK_TRUE),
 	};
 
 	xret = render_distortion_pipeline_cache_prewarm( //
@@ -841,6 +853,26 @@ render_resources_init(struct render_resources *r,
 
 	VK_NAME_PIPELINE(vk, r->compute.distortion.timewarp_pipeline,
 	                 "render_resources compute distortion timewarp pipeline");
+
+	xret = render_distortion_pipeline_cache_get(  //
+	    r->compute.distortion.pipeline_cache,     //
+	    vk,                                       //
+	    &distortion_variants[2],                  //
+	    &r->compute.distortion.overlay_pipeline); //
+	XVK_CHK_WITH_RET(xret, "render_distortion_pipeline_cache_get", false);
+
+	VK_NAME_PIPELINE(vk, r->compute.distortion.overlay_pipeline,
+	                 "render_resources compute distortion overlay pipeline");
+
+	xret = render_distortion_pipeline_cache_get(           //
+	    r->compute.distortion.pipeline_cache,              //
+	    vk,                                                //
+	    &distortion_variants[3],                           //
+	    &r->compute.distortion.overlay_timewarp_pipeline); //
+	XVK_CHK_WITH_RET(xret, "render_distortion_pipeline_cache_get", false);
+
+	VK_NAME_PIPELINE(vk, r->compute.distortion.overlay_timewarp_pipeline,
+	                 "render_resources compute distortion overlay timewarp pipeline");
 
 	size_t distortion_ubo_size = sizeof(struct render_compute_distortion_ubo_data);
 
@@ -984,6 +1016,8 @@ render_resources_fini(struct render_resources *r)
 	if (r->compute.distortion.pipeline_cache != NULL) {
 		r->compute.distortion.pipeline = VK_NULL_HANDLE;
 		r->compute.distortion.timewarp_pipeline = VK_NULL_HANDLE;
+		r->compute.distortion.overlay_pipeline = VK_NULL_HANDLE;
+		r->compute.distortion.overlay_timewarp_pipeline = VK_NULL_HANDLE;
 		render_distortion_pipeline_cache_destroy(&r->compute.distortion.pipeline_cache, vk);
 	}
 	D(PipelineLayout, r->compute.distortion.pipeline_layout);
@@ -992,7 +1026,7 @@ render_resources_fini(struct render_resources *r)
 
 	render_distortion_images_fini(r);
 	render_buffer_fini(vk, &r->compute.clear.ubo);
-	for (uint32_t i = 0; i < r->view_count; i++) {
+	for (uint32_t i = 0; i < RENDER_MAX_LAYER_RUNS_COUNT(r); i++) {
 		render_buffer_fini(vk, &r->compute.layer.ubos[i]);
 	}
 	render_buffer_fini(vk, &r->compute.distortion.ubo);

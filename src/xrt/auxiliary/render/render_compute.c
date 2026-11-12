@@ -159,6 +159,9 @@ update_compute_shared_descriptor_set(struct vk_bundle *vk,
                                      uint32_t ubo_binding,
                                      VkBuffer ubo_buffer,
                                      VkDeviceSize ubo_size,
+                                     uint32_t overlay_binding,
+                                     VkSampler overlay_samplers[XRT_MAX_VIEWS],
+                                     VkImageView overlay_image_views[XRT_MAX_VIEWS],
                                      VkDescriptorSet descriptor_set,
                                      uint32_t view_count)
 {
@@ -176,6 +179,13 @@ update_compute_shared_descriptor_set(struct vk_bundle *vk,
 		distortion_image_info[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
 
+	VkDescriptorImageInfo overlay_image_info[XRT_MAX_VIEWS];
+	for (uint32_t i = 0; i < view_count; ++i) {
+		overlay_image_info[i].sampler = overlay_samplers[i];
+		overlay_image_info[i].imageView = overlay_image_views[i];
+		overlay_image_info[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+
 	VkDescriptorImageInfo target_image_info = {
 	    .imageView = target_image_view,
 	    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -187,7 +197,7 @@ update_compute_shared_descriptor_set(struct vk_bundle *vk,
 	    .range = ubo_size,
 	};
 
-	VkWriteDescriptorSet write_descriptor_sets[4] = {
+	VkWriteDescriptorSet write_descriptor_sets[5] = {
 	    {
 	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 	        .dstSet = descriptor_set,
@@ -219,6 +229,14 @@ update_compute_shared_descriptor_set(struct vk_bundle *vk,
 	        .descriptorCount = 1,
 	        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 	        .pBufferInfo = &buffer_info,
+	    },
+	    {
+	        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	        .dstSet = descriptor_set,
+	        .dstBinding = overlay_binding,
+	        .descriptorCount = view_count,
+	        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	        .pImageInfo = overlay_image_info,
 	    },
 	};
 
@@ -288,6 +306,9 @@ dispatch_project_pipeline(struct render_compute *render,
                           VkImageLayout target_final_layout,
                           const struct render_viewport_data views[XRT_MAX_VIEWS],
                           const struct xrt_colour_rgb_f32 *color_gain,
+                          const struct render_sample_grid *sample_grid,
+                          const struct render_compute_overlay *overlay,
+                          bool do_timewarp,
                           VkPipeline pipeline)
 {
 	struct vk_bundle *vk = vk_from_render(render);
@@ -305,6 +326,84 @@ dispatch_project_pipeline(struct render_compute *render,
 		data->post_transforms[i] = src_norm_rects[i];
 	}
 	render_calc_color_gain_data(color_gain, &data->color_gain);
+	for (uint32_t i = 0; i < ARRAY_SIZE(data->sample_grid); i++) {
+		uint32_t grid = 1;
+		uint32_t grid_max = 1;
+		if (sample_grid != NULL && i < render->r->view_count && i < XRT_MAX_VIEWS) {
+			grid = CLAMP(sample_grid->min[i], 1, RENDER_MAX_SAMPLE_GRID);
+			grid_max = CLAMP(sample_grid->max[i], grid, RENDER_MAX_SAMPLE_GRID);
+		}
+		data->sample_grid[i] = (int32_t)grid;
+		data->sample_grid_max[i] = (int32_t)grid_max;
+		data->sample_grid_texels[i] = 0.0f;
+	}
+	// Never zero, the shader divides by it.
+	data->sample_grid_texels[0] = sample_grid != NULL ? MAX(sample_grid->texels_per_sample, 0.25f) : 1.0f;
+
+	/*
+	 * The overlay images: squashed for the pose at the start of scanout,
+	 * so all that is left for the timewarp is the scanout itself, as in
+	 * render_compute_projection_scanout_compensation. Without any, the
+	 * binding still has to hold something.
+	 */
+	VkSampler overlay_samplers[XRT_MAX_VIEWS];
+	VkImageView overlay_image_views[XRT_MAX_VIEWS];
+	data->overlay[1] = 0;
+	data->overlay[2] = 0;
+	data->overlay[3] = 0;
+	for (uint32_t i = 0; i < render->r->view_count; ++i) {
+		overlay_samplers[i] = overlay != NULL ? overlay->samplers[i] : r->samplers.mock;
+		overlay_image_views[i] = overlay != NULL ? overlay->image_views[i] : r->mock.color.image_view;
+
+		if (overlay == NULL) {
+			continue;
+		}
+
+		data->overlay_post_transforms[i] = overlay->norm_rects[i];
+
+		// The rects, from the UV of the view to that of the image.
+		const struct xrt_normalized_rect *nr = &overlay->norm_rects[i];
+		const uint32_t rect_count = MIN(overlay->rect_counts[i], RENDER_MAX_OVERLAY_RECTS);
+		for (uint32_t k = 0; k < rect_count; k++) {
+			const struct xrt_normalized_rect *rect = &overlay->rects[i][k];
+			const float x0 = rect->x * nr->w + nr->x;
+			const float y0 = rect->y * nr->h + nr->y;
+			const float x1 = (rect->x + rect->w) * nr->w + nr->x;
+			const float y1 = (rect->y + rect->h) * nr->h + nr->y;
+
+			data->overlay_rects[i][k][0] = MIN(x0, x1);
+			data->overlay_rects[i][k][1] = MIN(y0, y1);
+			data->overlay_rects[i][k][2] = MAX(x0, x1);
+			data->overlay_rects[i][k][3] = MAX(y0, y1);
+		}
+		if (i < 2) {
+			data->overlay[1 + i] = (int32_t)rect_count;
+		}
+
+		// And what the samples are kept inside of.
+		const struct xrt_normalized_rect *bounds = &overlay->bounds[i];
+		const float bx0 = bounds->x * nr->w + nr->x;
+		const float by0 = bounds->y * nr->h + nr->y;
+		const float bx1 = (bounds->x + bounds->w) * nr->w + nr->x;
+		const float by1 = (bounds->y + bounds->h) * nr->h + nr->y;
+
+		data->overlay_bounds[i][0] = MIN(bx0, bx1);
+		data->overlay_bounds[i][1] = MIN(by0, by1);
+		data->overlay_bounds[i][2] = MAX(bx0, bx1);
+		data->overlay_bounds[i][3] = MAX(by0, by1);
+
+		if (!do_timewarp) {
+			continue;
+		}
+
+		render_calc_time_warp_projection(&overlay->fovs[i], &data->overlay_timewarp_scanout_begin[i]);
+		render_calc_time_warp_matrix(             //
+		    &overlay->new_poses_scanout_begin[i], //
+		    &overlay->fovs[i],                    //
+		    &overlay->new_poses_scanout_end[i],   //
+		    &data->overlay_timewarp_scanout_end[i]);
+	}
+	data->overlay[0] = overlay != NULL ? (int32_t)CLAMP(overlay->max_grid, 1, RENDER_MAX_SAMPLE_GRID) : 1;
 
 
 	/*
@@ -350,6 +449,9 @@ dispatch_project_pipeline(struct render_compute *render,
 	    r->compute.ubo_binding,           //
 	    r->compute.distortion.ubo.buffer, //
 	    VK_WHOLE_SIZE,                    //
+	    r->compute.overlay_binding,       //
+	    overlay_samplers,                 //
+	    overlay_image_views,              //
 	    render->shared_descriptor_set,    //
 	    render->r->view_count);           //
 
@@ -589,7 +691,9 @@ render_compute_projection_timewarp(struct render_compute *render,
                                    VkImageView target_image_view,
                                    VkImageLayout target_final_layout,
                                    const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                   const struct xrt_colour_rgb_f32 *color_gain)
+                                   const struct xrt_colour_rgb_f32 *color_gain,
+                                   const struct render_sample_grid *sample_grid,
+                                   const struct render_compute_overlay *overlay)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
@@ -626,8 +730,9 @@ render_compute_projection_timewarp(struct render_compute *render,
 	}
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_norm_rects, target_image,
-	                          target_image_view, target_final_layout, views, color_gain,
-	                          r->compute.distortion.timewarp_pipeline);
+	                          target_image_view, target_final_layout, views, color_gain, sample_grid, overlay, true,
+	                          overlay != NULL ? r->compute.distortion.overlay_timewarp_pipeline
+	                                          : r->compute.distortion.timewarp_pipeline);
 }
 
 
@@ -648,7 +753,8 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
                                                VkImageView target_image_view,
                                                VkImageLayout target_final_layout,
                                                const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                               const struct xrt_colour_rgb_f32 *color_gain)
+                                               const struct xrt_colour_rgb_f32 *color_gain,
+                                               const struct render_sample_grid *sample_grid)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
@@ -681,7 +787,8 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
 	}
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
-	                          target_final_layout, views, color_gain, r->compute.distortion.timewarp_pipeline);
+	                          target_final_layout, views, color_gain, sample_grid, NULL, true,
+	                          r->compute.distortion.timewarp_pipeline);
 }
 
 void
@@ -693,13 +800,17 @@ render_compute_projection_no_timewarp(struct render_compute *render,
                                       VkImageView target_image_view,
                                       VkImageLayout target_final_layout,
                                       const struct render_viewport_data views[XRT_MAX_VIEWS],
-                                      const struct xrt_colour_rgb_f32 *color_gain)
+                                      const struct xrt_colour_rgb_f32 *color_gain,
+                                      const struct render_sample_grid *sample_grid,
+                                      const struct render_compute_overlay *overlay)
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
-	                          target_final_layout, views, color_gain, r->compute.distortion.pipeline);
+	                          target_final_layout, views, color_gain, sample_grid, overlay, false,
+	                          overlay != NULL ? r->compute.distortion.overlay_pipeline
+	                                          : r->compute.distortion.pipeline);
 }
 
 void
@@ -778,6 +889,9 @@ render_compute_clear(struct render_compute *render,
 	    r->compute.ubo_binding,           //
 	    r->compute.clear.ubo.buffer,      //
 	    VK_WHOLE_SIZE,                    // ubo_size
+	    r->compute.overlay_binding,       //
+	    src_samplers,                     // overlay_samplers, not read
+	    src_image_views,                  // overlay_image_views, not read
 	    render->shared_descriptor_set,    // descriptor_set
 	    render->r->view_count);           //
 

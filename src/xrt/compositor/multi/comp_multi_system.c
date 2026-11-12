@@ -1037,6 +1037,22 @@ system_compositor_get_gpu_memory_info(struct xrt_system_compositor *xsc, struct 
 }
 
 // Only stores or reads a value the render thread picks up every frame.
+static xrt_result_t
+system_compositor_set_supersample_filter(struct xrt_system_compositor *xsc, bool enabled)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return xrt_comp_set_supersample_filter(&msc->xcn->base, enabled);
+}
+
+static xrt_result_t
+system_compositor_get_supersample_filter(struct xrt_system_compositor *xsc, bool *out_enabled)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+
+	return xrt_comp_get_supersample_filter(&msc->xcn->base, out_enabled);
+}
+
 static void
 system_compositor_node_break_apart(struct xrt_system_node *node)
 {
@@ -1196,6 +1212,8 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->base.set_display_color_gain = system_compositor_set_display_color_gain;
 	msc->base.get_display_color_gain = system_compositor_get_display_color_gain;
 	msc->base.get_gpu_memory_info = system_compositor_get_gpu_memory_info;
+	msc->base.set_supersample_filter = system_compositor_set_supersample_filter;
+	msc->base.get_supersample_filter = system_compositor_get_supersample_filter;
 	msc->xmcc.set_frame_divisor = system_compositor_set_frame_divisor;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;

@@ -187,5 +187,17 @@
 		"in": [
 			{"name": "gain", "type": "struct xrt_colour_rgb_f32"}
 		]
+	},
+
+	"system_get_supersample_filter": {
+		"out": [
+			{"name": "enabled", "type": "bool"}
+		]
+	},
+
+	"system_set_supersample_filter": {
+		"in": [
+			{"name": "enabled", "type": "bool"}
+		]
 	}
 }

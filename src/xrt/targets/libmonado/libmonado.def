@@ -40,3 +40,5 @@ EXPORTS
     mnd_root_set_client_frame_divisor
     mnd_root_set_display_color_gain
     mnd_root_get_display_color_gain
+    mnd_root_set_supersample_filter
+    mnd_root_get_supersample_filter
