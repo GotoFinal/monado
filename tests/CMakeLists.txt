@@ -70,7 +70,7 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
 endif()
 if(TARGET ipc_server)
-	list(APPEND tests tests_ipc_thread_shutdown)
+	list(APPEND tests tests_ipc_thread_shutdown tests_ipc_server_settings)
 endif()
 if(XRT_MODULE_CONSTELLATION_TRACKING)
 	list(APPEND tests tests_constellation_quaternion_manifold)
@@ -212,4 +212,9 @@ if(TARGET ipc_server)
 		)
 	target_link_libraries(tests_ipc_thread_shutdown PRIVATE ipc_shared aux_os base)
 	set_tests_properties(tests_ipc_thread_shutdown PROPERTIES TIMEOUT 10)
+
+	target_sources(
+		tests_ipc_server_settings PRIVATE ../src/xrt/ipc/server/ipc_server_settings.c
+		)
+	target_link_libraries(tests_ipc_server_settings PRIVATE aux_os)
 endif()

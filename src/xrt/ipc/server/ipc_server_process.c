@@ -20,6 +20,7 @@
 #include "xrt/xrt_config_os.h"
 
 #include "os/os_time.h"
+#include "util/u_device.h"
 #include "util/u_var.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
@@ -245,6 +246,8 @@ teardown_all(struct ipc_server *s)
 
 	u_process_destroy(s->process);
 
+	ipc_server_settings_fini(&s->settings);
+
 	// Destroyed last.
 	os_mutex_destroy(&s->global_state.lock);
 }
@@ -393,8 +396,19 @@ init_all(struct ipc_server *s,
 	uint64_t delay_ms = debug_get_num_option_exit_when_idle_delay_ms();
 	s->exit_when_idle_delay_ns = delay_ms * U_TIME_1MS_IN_NS;
 
+	// What was set while the service ran last time goes before what it starts with.
+	ipc_server_settings_init(&s->settings);
+	float kept[3];
+
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF, kept)) {
+		u_device_set_hold_pose_when_off(kept[0] != 0.0f);
+	}
+
 	// Runtime controllable client defaults, see monado-ctl.
 	float view_scale = debug_get_float_option_app_view_scale_percent();
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_VIEW_SCALE, kept)) {
+		view_scale = kept[0];
+	}
 	if (!isfinite(view_scale)) {
 		view_scale = 100.0f;
 	}
@@ -407,6 +421,9 @@ init_all(struct ipc_server *s,
 	s->view_scale_change.reported_percent = view_scale;
 
 	long divisor = debug_get_num_option_app_frame_divisor();
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_FRAME_DIVISOR, kept)) {
+		divisor = lroundf(kept[0]);
+	}
 	if (divisor < 1 || divisor > U_PACING_APP_MAX_FRAME_DIVISOR) {
 		long clamped = CLAMP(divisor, 1, U_PACING_APP_MAX_FRAME_DIVISOR);
 		IPC_WARN(s, "U_PACING_APP_FRAME_DIVISOR=%ld out of range, using %ld", divisor, clamped);
@@ -1083,6 +1100,49 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 
 error:
 	return xret;
+}
+
+void
+ipc_server_apply_kept_settings_to_system(struct ipc_server *s)
+{
+	if (s->xsysc == NULL || xrt_atomic_s32_cmpxchg(&s->settings_applied_to_system, 0, 1) != 0) {
+		return;
+	}
+
+	float kept[3];
+
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_COLOR_GAIN, kept)) {
+		const struct xrt_colour_rgb_f32 gain = {kept[0], kept[1], kept[2]};
+		xrt_result_t xret = xrt_syscomp_set_display_color_gain(s->xsysc, &gain);
+		if (xret != XRT_SUCCESS) {
+			IPC_WARN(s, "Kept display colour gain %f, %f, %f not taken: %d", gain.r, gain.g, gain.b, xret);
+		} else {
+			IPC_INFO(s, "Kept display colour gain %f, %f, %f is back", gain.r, gain.g, gain.b);
+		}
+	}
+
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_SUPERSAMPLE_FILTER, kept)) {
+		xrt_result_t xret = xrt_syscomp_set_supersample_filter(s->xsysc, kept[0] != 0.0f);
+		if (xret != XRT_SUCCESS) {
+			IPC_WARN(s, "Kept supersample filter setting not taken: %d", xret);
+		} else {
+			IPC_INFO(s, "Kept supersample filter setting is back: %s", kept[0] != 0.0f ? "on" : "off");
+		}
+	}
+
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_REFRESH_RATE, kept)) {
+		// Only if it is not what the display runs at anyway: a change of mode takes a moment.
+		float current_hz = 0.0f;
+		xrt_result_t xret = xrt_syscomp_get_display_refresh_rate(s->xsysc, &current_hz);
+		if (xret == XRT_SUCCESS && fabsf(current_hz - kept[0]) >= 0.5f) {
+			xret = xrt_syscomp_request_display_refresh_rate(s->xsysc, kept[0]);
+			if (xret != XRT_SUCCESS) {
+				IPC_WARN(s, "Kept display refresh rate %.2f Hz not taken: %d", kept[0], xret);
+			} else {
+				IPC_INFO(s, "Kept display refresh rate %.2f Hz is back", kept[0]);
+			}
+		}
+	}
 }
 
 xrt_result_t
@@ -1968,6 +2028,7 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 	if (xret != XRT_SUCCESS) {
 		U_LOG_CHK_ONLY_PRINT(log_level, xret, "ipc_server_init_system_if_available_locked");
 	}
+	ipc_server_apply_kept_settings_to_system(s);
 
 	// Start the debug UI now (if enabled).
 	u_debug_gui_start(s->debug_gui, s->xinst, s->xsysd);

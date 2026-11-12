@@ -26,6 +26,7 @@
 #include "shared/ipc_message_channel.h"
 
 #include "ipc_server_interface.h"
+#include "ipc_server_settings.h"
 
 #include <stdio.h>
 
@@ -586,7 +587,27 @@ struct ipc_server
 		 */
 		double bytes_per_scale_unit;
 	} view_scale_change;
+
+	/*!
+	 * What was last asked for of the settings that are changed while the
+	 * service runs, read when it starts and written on every change.
+	 */
+	struct ipc_server_settings settings;
+
+	//! Not zero once the kept settings of the system compositor were handed to it.
+	xrt_atomic_s32_t settings_applied_to_system;
 };
+
+/*!
+ * Hand the kept settings that are the system compositor's (colour gain,
+ * supersample filter, refresh rate) to it, once, after it was created. Not
+ * with the global lock held: a change of the refresh rate waits for the
+ * render thread.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_apply_kept_settings_to_system(struct ipc_server *s);
 
 /*!
  * Finish setting up the server by creating the system, compositor and devices.

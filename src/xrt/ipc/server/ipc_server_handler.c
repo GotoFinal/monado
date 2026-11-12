@@ -435,6 +435,10 @@ ipc_handle_instance_is_system_available(volatile struct ipc_client_state *ics, b
 
 cleanup:
 	os_mutex_unlock(&s->global_state.lock);
+
+	// For a system that was not there yet when the service started.
+	ipc_server_apply_kept_settings_to_system(s);
+
 	return xret;
 }
 
@@ -1693,6 +1697,7 @@ ipc_handle_system_set_hold_pose_when_off(volatile struct ipc_client_state *_ics,
 	IPC_INFO(s, "System setting hold-pose-when-off to %s.", hold ? "on" : "off");
 
 	u_device_set_hold_pose_when_off(hold != 0);
+	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF, hold != 0 ? 1.0f : 0.0f, 0.0f, 0.0f);
 
 	return XRT_SUCCESS;
 }
@@ -1751,6 +1756,9 @@ ipc_handle_system_request_display_refresh_rate(volatile struct ipc_client_state 
 	xrt_result_t xret = xrt_syscomp_request_display_refresh_rate(s->xsysc, display_refresh_rate_hz);
 	if (xret != XRT_SUCCESS) {
 		IPC_WARN(s, "System display refresh rate change to %.2f Hz failed: %d", display_refresh_rate_hz, xret);
+	} else {
+		ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_REFRESH_RATE, display_refresh_rate_hz, 0.0f,
+		                        0.0f);
 	}
 
 	return xret;
@@ -1783,6 +1791,8 @@ ipc_handle_system_set_display_color_gain(volatile struct ipc_client_state *_ics,
 	xrt_result_t xret = xrt_syscomp_set_display_color_gain(s->xsysc, gain);
 	if (xret != XRT_SUCCESS) {
 		IPC_WARN(s, "Setting the display colour gain failed: %d", xret);
+	} else {
+		ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_COLOR_GAIN, gain->r, gain->g, gain->b);
 	}
 
 	return xret;
@@ -1811,7 +1821,13 @@ ipc_handle_system_set_supersample_filter(volatile struct ipc_client_state *_ics,
 
 	IPC_DEBUG(s, "Supersample filter %s requested by client %u.", enabled ? "on" : "off", _ics->client_state.id);
 
-	return xrt_syscomp_set_supersample_filter(s->xsysc, enabled);
+	xrt_result_t xret = xrt_syscomp_set_supersample_filter(s->xsysc, enabled);
+	if (xret == XRT_SUCCESS) {
+		ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_SUPERSAMPLE_FILTER, enabled ? 1.0f : 0.0f,
+		                        0.0f, 0.0f);
+	}
+
+	return xret;
 }
 
 xrt_result_t
@@ -1857,7 +1873,15 @@ ipc_handle_system_get_default_view_scale(volatile struct ipc_client_state *_ics,
 xrt_result_t
 ipc_handle_system_set_default_view_scale(volatile struct ipc_client_state *_ics, float percent)
 {
-	return ipc_server_set_default_view_scale(_ics->server, percent);
+	struct ipc_server *s = _ics->server;
+
+	xrt_result_t xret = ipc_server_set_default_view_scale(s, percent);
+	if (xret == XRT_SUCCESS) {
+		// What was asked for: what a lack of GPU memory made of it may not be so next time.
+		ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_VIEW_SCALE, percent, 0.0f, 0.0f);
+	}
+
+	return xret;
 }
 
 xrt_result_t
@@ -1869,7 +1893,14 @@ ipc_handle_system_get_default_frame_divisor(volatile struct ipc_client_state *_i
 xrt_result_t
 ipc_handle_system_set_default_frame_divisor(volatile struct ipc_client_state *_ics, uint32_t divisor)
 {
-	return ipc_server_set_default_frame_divisor(_ics->server, divisor);
+	struct ipc_server *s = _ics->server;
+
+	xrt_result_t xret = ipc_server_set_default_frame_divisor(s, divisor);
+	if (xret == XRT_SUCCESS) {
+		ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_FRAME_DIVISOR, (float)divisor, 0.0f, 0.0f);
+	}
+
+	return xret;
 }
 
 xrt_result_t
