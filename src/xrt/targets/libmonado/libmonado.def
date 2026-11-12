@@ -42,3 +42,7 @@ EXPORTS
     mnd_root_get_display_color_gain
     mnd_root_set_supersample_filter
     mnd_root_get_supersample_filter
+    mnd_root_set_dynamic_resolution
+    mnd_root_get_dynamic_resolution
+    mnd_root_set_dynamic_resolution_suspended
+    mnd_root_get_dynamic_resolution_state

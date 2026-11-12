@@ -27,6 +27,7 @@
 
 #include "ipc_server_interface.h"
 #include "ipc_server_settings.h"
+#include "ipc_server_dynamic_resolution.h"
 
 #include <stdio.h>
 
@@ -581,12 +582,43 @@ struct ipc_server
 		float reported_percent;
 
 		/*!
+		 * The scale that was last set by hand, which is not the one in
+		 * use while dynamic resolution moves it.
+		 */
+		float manual_percent;
+
+		/*!
 		 * GPU memory the apps freed per unit of pixel count (the one at
 		 * 100% is one unit) when the last change took them to the low
 		 * resolution, zero until measured. Only used by the worker.
 		 */
 		double bytes_per_scale_unit;
 	} view_scale_change;
+
+	/*!
+	 * Dynamic resolution, see ipc_server_set_dynamic_resolution: a thread
+	 * that looks at the frames of the main app twice a second and asks
+	 * for another default view scale when that is called for. It sleeps
+	 * while there is nothing for it to do. Protected by the lock of
+	 * @ref oth, which is never held together with another lock.
+	 */
+	struct
+	{
+		struct os_thread_helper oth;
+
+		//! The thread runs, without it the settings are kept but nothing is done.
+		bool started;
+
+		struct ipc_dynres_settings settings;
+
+		//! Told to leave the scale alone for now, see ipc_server_set_dynamic_resolution_suspended.
+		bool suspended;
+
+		//! What the thread last made of the app, for those who ask.
+		enum ipc_dynres_state state;
+		float fps;
+		float load;
+	} dynres;
 
 	/*!
 	 * What was last asked for of the settings that are changed while the
@@ -730,6 +762,39 @@ ipc_server_get_default_view_scale(struct ipc_server *s, float *out_percent);
  */
 xrt_result_t
 ipc_server_set_default_view_scale(struct ipc_server *s, float percent);
+
+/*!
+ * The settings and the state of dynamic resolution.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_get_dynamic_resolution(struct ipc_server *s, struct ipc_dynamic_resolution *out_dynres);
+
+/*!
+ * Set dynamic resolution up (the fields that are only read and suspended are
+ * not looked at). While it is on the service lowers the default view scale
+ * when the main app is below the frame rate for long enough and the GPU is
+ * what holds it back, and raises it when the GPU has room for long enough,
+ * between the two scales given. A scale set by hand with
+ * @ref ipc_server_set_default_view_scale is where it goes on from, and is
+ * what comes back when it is turned off.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_dynamic_resolution(struct ipc_server *s, const struct ipc_dynamic_resolution *dynres);
+
+/*!
+ * Have dynamic resolution leave the scale alone until told otherwise, for
+ * something that wants a scale of its own for a while (a low one while the
+ * user sleeps). Not kept over a restart, and without effect on whether it is
+ * turned on.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_dynamic_resolution_suspended(struct ipc_server *s, bool suspended);
 
 /*!
  * Seed a freshly created app system of a client with the server's default

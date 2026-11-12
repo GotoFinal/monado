@@ -28,6 +28,9 @@ static const struct
     [IPC_SERVER_SETTING_COLOR_GAIN] = {"color_gain", 3},
     [IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF] = {"hold_pose_when_off", 1},
     [IPC_SERVER_SETTING_REFRESH_RATE] = {"refresh_rate", 1},
+    [IPC_SERVER_SETTING_DYNAMIC_RESOLUTION] = {"dynamic_resolution", 3},
+    [IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_RANGE] = {"dynamic_resolution_range", 2},
+    [IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_HOLD] = {"dynamic_resolution_hold", 2},
 };
 
 static void

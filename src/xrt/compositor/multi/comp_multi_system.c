@@ -961,6 +961,34 @@ system_compositor_set_frame_divisor(struct xrt_system_compositor *xsc,
 	return XRT_SUCCESS;
 }
 
+static xrt_result_t
+system_compositor_get_frame_stats(struct xrt_system_compositor *xsc,
+                                  struct xrt_compositor *xc,
+                                  struct xrt_compositor_frame_stats *out_stats)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+	struct multi_compositor *mc = multi_compositor(xc);
+
+	struct u_pacing_app_stats stats = {0};
+
+	// The pacer is only touched with this lock held, the caller makes sure mc stays alive.
+	os_mutex_lock(&msc->list_and_timing_lock);
+	bool got = u_pa_get_stats(mc->upa, &stats);
+	os_mutex_unlock(&msc->list_and_timing_lock);
+
+	if (!got) {
+		return XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED;
+	}
+
+	*out_stats = (struct xrt_compositor_frame_stats){
+	    .frame_count = stats.frame_count,
+	    .display_period_ns = stats.display_period_ns,
+	    .frame_divisor = stats.frame_divisor,
+	};
+
+	return XRT_SUCCESS;
+}
+
 
 /*
  *
@@ -1215,6 +1243,7 @@ comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
 	msc->base.set_supersample_filter = system_compositor_set_supersample_filter;
 	msc->base.get_supersample_filter = system_compositor_get_supersample_filter;
 	msc->xmcc.set_frame_divisor = system_compositor_set_frame_divisor;
+	msc->xmcc.get_frame_stats = system_compositor_get_frame_stats;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;
 	msc->upaf = upaf;

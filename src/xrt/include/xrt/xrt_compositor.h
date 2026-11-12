@@ -2525,6 +2525,21 @@ struct xrt_compositor_session_running_state
 	enum xrt_view_type active_view_type;
 };
 
+/*!
+ * How many frames of a client/session there were since the session was made
+ * and what it is paced to. Two readings a moment apart give the frame rate in
+ * between.
+ */
+struct xrt_compositor_frame_stats
+{
+	//! Frames whose GPU work has finished.
+	uint64_t frame_count;
+	//! The display period the app is paced to.
+	int64_t display_period_ns;
+	//! The app renders every Nth display frame.
+	uint32_t frame_divisor;
+};
+
 struct xrt_system_compositor;
 
 /*!
@@ -2614,6 +2629,15 @@ struct xrt_multi_compositor_control
 	xrt_result_t (*set_frame_divisor)(struct xrt_system_compositor *xsc,
 	                                  struct xrt_compositor *xc,
 	                                  uint32_t frame_divisor);
+
+	/*!
+	 * The count of this client/session's frames so far, see
+	 * @ref xrt_compositor_frame_stats. Safe to call from any thread while
+	 * the compositor is alive. Optional, may be NULL.
+	 */
+	xrt_result_t (*get_frame_stats)(struct xrt_system_compositor *xsc,
+	                                struct xrt_compositor *xc,
+	                                struct xrt_compositor_frame_stats *out_stats);
 };
 
 /*!
@@ -2891,6 +2915,28 @@ xrt_syscomp_set_frame_divisor(struct xrt_system_compositor *xsc, struct xrt_comp
 	}
 
 	return xsc->xmcc->set_frame_divisor(xsc, xc, frame_divisor);
+}
+
+/*!
+ * @copydoc xrt_multi_compositor_control::get_frame_stats
+ *
+ * Helper for calling through the function pointer.
+ *
+ * If the system compositor @p xsc does not implement @ref xrt_multi_compositor_control,
+ * or this function, this returns @ref XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_get_frame_stats(struct xrt_system_compositor *xsc,
+                            struct xrt_compositor *xc,
+                            struct xrt_compositor_frame_stats *out_stats)
+{
+	if (xsc->xmcc == NULL || xsc->xmcc->get_frame_stats == NULL) {
+		return XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED;
+	}
+
+	return xsc->xmcc->get_frame_stats(xsc, xc, out_stats);
 }
 
 /*!

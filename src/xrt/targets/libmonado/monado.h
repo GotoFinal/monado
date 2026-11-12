@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 14
+#define MND_API_VERSION_MINOR 15
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -1070,6 +1070,152 @@ mnd_root_set_supersample_filter(mnd_root_t *root, bool enabled);
  */
 mnd_result_t
 mnd_root_get_supersample_filter(mnd_root_t *root, bool *out_enabled);
+
+/*!
+ * What dynamic resolution makes of the main app, see
+ * @ref mnd_root_get_dynamic_resolution_state.
+ */
+typedef enum mnd_dynamic_resolution_state
+{
+	//! Not turned on.
+	MND_DYNAMIC_RESOLUTION_STATE_OFF = 0,
+	//! Turned on, but suspended, see @ref mnd_root_set_dynamic_resolution_suspended.
+	MND_DYNAMIC_RESOLUTION_STATE_SUSPENDED = 1,
+	//! No app that renders.
+	MND_DYNAMIC_RESOLUTION_STATE_NO_APP = 2,
+	//! A change of the render scale is on its way, or the app is getting used to it.
+	MND_DYNAMIC_RESOLUTION_STATE_SETTLING = 3,
+	//! The frame rate is kept and the GPU has no room for more.
+	MND_DYNAMIC_RESOLUTION_STATE_STEADY = 4,
+	//! The frame rate is too low and the GPU is what limits it: the scale goes down.
+	MND_DYNAMIC_RESOLUTION_STATE_GPU_BOUND = 5,
+	//! The frame rate is too low but the GPU has time left: a lower scale would not help.
+	MND_DYNAMIC_RESOLUTION_STATE_NOT_GPU_BOUND = 6,
+	//! The frame rate is kept and the GPU has room: the scale goes up.
+	MND_DYNAMIC_RESOLUTION_STATE_HEADROOM = 7,
+	//! How busy the GPU is can not be read on this system (not an NVIDIA GPU): nothing is done.
+	MND_DYNAMIC_RESOLUTION_STATE_NO_GPU_LOAD = 8,
+} mnd_dynamic_resolution_state_t;
+
+/*!
+ * Set dynamic resolution up. While it is on the service changes the default
+ * render scale (see @ref mnd_root_set_default_view_scale) by itself: up when
+ * the GPU has been less busy than @p gpu_target_percent allows for
+ * @p raise_after_s, down when the main app has been below the frame rate for
+ * @p lower_after_s with the GPU about that busy, never by itself outside of
+ * @p min_percent to @p max_percent. An app
+ * that is slow for another reason (its CPU) keeps its scale. How busy the GPU
+ * is comes from its driver, which only NVIDIA's lets the service read. Every change is
+ * looked at again a few seconds later, and is taken back and not tried again
+ * for some minutes if it did not do what it was for.
+ *
+ * A render scale set by hand while it is on is where it goes on from, also
+ * outside of the range (it then stays until the app does not keep its frame
+ * rate with it), where the scale returns to when no app runs, and what comes
+ * back when dynamic resolution is turned off.
+ * @ref mnd_root_get_default_view_scale gives the scale in use.
+ *
+ * The settings are kept over a restart of the service. Values out of range
+ * are brought into it: the frame rate to 10 to 1000, the scales to 10 to 500
+ * with the highest not below the lowest, the times to 0.5 to 600 seconds, the
+ * GPU target to 50 to 100.
+ *
+ * Supported in version 1.15 and above.
+ *
+ * @since 1.15
+ *
+ * @param root          The libmonado state.
+ * @param enabled       True to turn it on.
+ * @param target_fps    The frame rate to keep. What the display shows of the
+ *                      app (its refresh rate over the frame divisor) is used
+ *                      if that is less.
+ * @param min_percent   Lowest render scale, in percent of the pixel count.
+ * @param max_percent   Highest render scale, in percent of the pixel count.
+ * @param lower_after_s Seconds the frame rate has to be too low before the
+ *                      scale is lowered.
+ * @param raise_after_s Seconds the GPU has to have room before the scale is
+ *                      raised.
+ * @param gpu_target_percent How busy the scale may make the GPU, in percent
+ *                      of the time, 50 to 100: the scale is raised up to
+ *                      this. With more than 95 the GPU runs at its limit and
+ *                      the scale comes down as soon as frames are missing.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE if a value is not
+ *         a number, MND_ERROR_OPERATION_FAILED otherwise.
+ */
+mnd_result_t
+mnd_root_set_dynamic_resolution(mnd_root_t *root,
+                                bool enabled,
+                                float target_fps,
+                                float min_percent,
+                                float max_percent,
+                                float lower_after_s,
+                                float raise_after_s,
+                                float gpu_target_percent);
+
+/*!
+ * The settings of dynamic resolution, see
+ * @ref mnd_root_set_dynamic_resolution. Any of the out pointers may be NULL.
+ *
+ * Supported in version 1.15 and above.
+ *
+ * @since 1.15
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_OPERATION_FAILED otherwise.
+ */
+mnd_result_t
+mnd_root_get_dynamic_resolution(mnd_root_t *root,
+                                bool *out_enabled,
+                                float *out_target_fps,
+                                float *out_min_percent,
+                                float *out_max_percent,
+                                float *out_lower_after_s,
+                                float *out_raise_after_s,
+                                float *out_gpu_target_percent);
+
+/*!
+ * Have dynamic resolution leave the render scale alone until told otherwise.
+ * For a program that wants a scale of its own for a while, such as a low one
+ * while the user sleeps: suspend, set the scale, and later set the scale back
+ * and end the suspension. It does not change whether dynamic resolution is
+ * turned on, does nothing if it is off, and is not kept over a restart of the
+ * service.
+ *
+ * Supported in version 1.15 and above.
+ *
+ * @since 1.15
+ *
+ * @param root      The libmonado state.
+ * @param suspended True to suspend, false to let it work again.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_OPERATION_FAILED otherwise.
+ */
+mnd_result_t
+mnd_root_set_dynamic_resolution_suspended(mnd_root_t *root, bool suspended);
+
+/*!
+ * What dynamic resolution is doing. Any of the out pointers may be NULL.
+ *
+ * Supported in version 1.15 and above.
+ *
+ * @since 1.15
+ *
+ * @param root                      The libmonado state.
+ * @param[out] out_suspended        True if it was told to leave the scale alone.
+ * @param[out] out_state            What it makes of the main app.
+ * @param[out] out_fps              The frame rate of the main app, zero if
+ *                                  none renders or it is off.
+ * @param[out] out_gpu_load_percent The share of the time the GPU is busy, in
+ *                                  percent, as its driver tells it.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_OPERATION_FAILED otherwise.
+ */
+mnd_result_t
+mnd_root_get_dynamic_resolution_state(mnd_root_t *root,
+                                      bool *out_suspended,
+                                      mnd_dynamic_resolution_state_t *out_state,
+                                      float *out_fps,
+                                      float *out_gpu_load_percent);
 
 #ifdef __cplusplus
 }

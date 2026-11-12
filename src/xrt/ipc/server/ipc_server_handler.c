@@ -1885,6 +1885,44 @@ ipc_handle_system_set_default_view_scale(volatile struct ipc_client_state *_ics,
 }
 
 xrt_result_t
+ipc_handle_system_get_dynamic_resolution(volatile struct ipc_client_state *_ics,
+                                         struct ipc_dynamic_resolution *out_dynres)
+{
+	return ipc_server_get_dynamic_resolution(_ics->server, out_dynres);
+}
+
+xrt_result_t
+ipc_handle_system_set_dynamic_resolution(volatile struct ipc_client_state *_ics,
+                                         const struct ipc_dynamic_resolution *dynres)
+{
+	struct ipc_server *s = _ics->server;
+
+	xrt_result_t xret = ipc_server_set_dynamic_resolution(s, dynres);
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+
+	// What it was made of, not what was sent.
+	struct ipc_dynamic_resolution now = {0};
+	ipc_server_get_dynamic_resolution(s, &now);
+
+	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION, now.enabled ? 1.0f : 0.0f,
+	                        now.target_fps, now.gpu_target_percent);
+	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_RANGE, now.min_percent,
+	                        now.max_percent, 0.0f);
+	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_HOLD, now.lower_after_s,
+	                        now.raise_after_s, 0.0f);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_set_dynamic_resolution_suspended(volatile struct ipc_client_state *_ics, bool suspended)
+{
+	return ipc_server_set_dynamic_resolution_suspended(_ics->server, suspended);
+}
+
+xrt_result_t
 ipc_handle_system_get_default_frame_divisor(volatile struct ipc_client_state *_ics, uint32_t *out_divisor)
 {
 	return ipc_server_get_default_frame_divisor(_ics->server, out_divisor);

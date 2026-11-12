@@ -30,6 +30,7 @@
 #include "util/u_debug_gui.h"
 #include "util/u_pretty_print.h"
 #include "util/u_pacing.h"
+#include "util/u_gpu_load.h"
 
 #include "math/m_api.h"
 
@@ -118,6 +119,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(view_scale_dip_always, "IPC_VIEW_SCALE_DIP_ALWAYS", f
 
 static void *
 view_scale_change_thread(void *ptr);
+
+//! How often dynamic resolution looks at the frames of the app.
+#define IPC_DYNRES_TICK_NS ((int64_t)500 * U_TIME_1MS_IN_NS)
+
+static void *
+dynres_thread(void *ptr);
 
 /*
  * "XRT_NO_STDIN" option disables stdin and prevents monado-service from terminating.
@@ -228,7 +235,9 @@ teardown_all(struct ipc_server *s)
 {
 	u_var_remove_root(s);
 
-	// Uses the clients and the system compositor.
+	// Use the clients and the system compositor, and the first one the second.
+	os_thread_helper_destroy(&s->dynres.oth);
+	s->dynres.started = false;
 	os_thread_helper_destroy(&s->view_scale_change.oth);
 	s->view_scale_change.started = false;
 
@@ -377,6 +386,14 @@ init_all(struct ipc_server *s,
 		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
 	}
 
+	ret = os_thread_helper_init(&s->dynres.oth);
+	if (ret < 0) {
+		IPC_ERROR(s, "Dynamic resolution thread helper failed to init!");
+		os_thread_helper_destroy(&s->view_scale_change.oth);
+		os_mutex_destroy(&s->global_state.lock);
+		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
+	}
+
 	/*!
 	 * @todo NULL is also returned when the pidfile can't be created, for example without a runtime dir, which is
 	 * then reported as an already running service.
@@ -419,6 +436,25 @@ init_all(struct ipc_server *s,
 	}
 	s->client_defaults.view_scale_percent = view_scale;
 	s->view_scale_change.reported_percent = view_scale;
+	s->view_scale_change.manual_percent = view_scale;
+
+	ipc_dynres_default_settings(&s->dynres.settings);
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION, kept)) {
+		s->dynres.settings.enabled = kept[0] != 0.0f;
+		s->dynres.settings.target_fps = kept[1];
+		s->dynres.settings.gpu_target_percent = kept[2];
+	}
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_RANGE, kept)) {
+		s->dynres.settings.min_percent = kept[0];
+		s->dynres.settings.max_percent = kept[1];
+	}
+	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_HOLD, kept)) {
+		s->dynres.settings.lower_after_s = kept[0];
+		s->dynres.settings.raise_after_s = kept[1];
+	}
+	if (!ipc_dynres_sanitize_settings(&s->dynres.settings)) {
+		ipc_dynres_default_settings(&s->dynres.settings);
+	}
 
 	long divisor = debug_get_num_option_app_frame_divisor();
 	if (ipc_server_settings_get(&s->settings, IPC_SERVER_SETTING_FRAME_DIVISOR, kept)) {
@@ -453,6 +489,13 @@ init_all(struct ipc_server *s,
 		IPC_WARN(s, "Failed to start the view scale change thread, changes are applied without checks");
 	} else {
 		s->view_scale_change.started = true;
+	}
+
+	ret = os_thread_helper_start(&s->dynres.oth, dynres_thread, s);
+	if (ret < 0) {
+		IPC_WARN(s, "Failed to start the dynamic resolution thread, the render scale is not changed by it");
+	} else {
+		s->dynres.started = true;
 	}
 
 	u_var_add_root(s, "IPC Server", false);
@@ -1642,8 +1685,12 @@ ipc_server_get_default_view_scale(struct ipc_server *s, float *out_percent)
 	return XRT_SUCCESS;
 }
 
-xrt_result_t
-ipc_server_set_default_view_scale(struct ipc_server *s, float percent)
+/*!
+ * Ask for a default view scale: @p by_hand for one that was set from outside,
+ * which is the one to go back to, not for one dynamic resolution picked.
+ */
+static xrt_result_t
+view_scale_request(struct ipc_server *s, float percent, bool by_hand)
 {
 	if (!isfinite(percent) || percent < IPC_VIEW_SCALE_MIN_PERCENT || percent > IPC_VIEW_SCALE_MAX_PERCENT) {
 		IPC_WARN(s, "View scale %.1f%% out of range [%.0f, %.0f]", percent, IPC_VIEW_SCALE_MIN_PERCENT,
@@ -1655,6 +1702,9 @@ ipc_server_set_default_view_scale(struct ipc_server *s, float percent)
 
 	const bool started = s->view_scale_change.started;
 	s->view_scale_change.reported_percent = percent;
+	if (by_hand) {
+		s->view_scale_change.manual_percent = percent;
+	}
 	if (started) {
 		s->view_scale_change.requested_percent = percent;
 		s->view_scale_change.requested_ns = os_monotonic_get_ns();
@@ -1670,6 +1720,312 @@ ipc_server_set_default_view_scale(struct ipc_server *s, float percent)
 	if (!started) {
 		view_scale_apply_to_followers(s, percent, true);
 		IPC_INFO(s, "Default view scale set to %.1f%%", percent);
+	}
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_default_view_scale(struct ipc_server *s, float percent)
+{
+	return view_scale_request(s, percent, true);
+}
+
+/*
+ *
+ * Dynamic resolution.
+ *
+ */
+
+//! The frame count of the app that was looked at last, to tell what came since.
+struct dynres_last
+{
+	bool valid;
+	uint32_t app_id;
+	struct xrt_compositor_frame_stats stats;
+};
+
+/*!
+ * What the main app rendered since the last call, the scale it has and how
+ * busy the GPU is.
+ */
+static void
+dynres_take_sample(struct ipc_server *s,
+                   struct dynres_last *last,
+                   struct u_gpu_load *gpu_load,
+                   struct ipc_dynres_sample *out_sample)
+{
+	struct xrt_compositor_frame_stats stats = {0};
+	bool present = false;
+	uint32_t app_id = 0;
+
+	os_mutex_lock(&s->global_state.lock);
+
+	const float scale = s->client_defaults.view_scale_percent;
+	const int index = s->global_state.active_client_index;
+
+	if (index >= 0 && s->xsysc != NULL) {
+		volatile struct ipc_client_state *ics = &s->threads[index].ics;
+
+		// Not one with a size of its own: the default scale does nothing for it.
+		if (ics->server_thread_index >= 0 && ics->xc != NULL && ics->client_state.session_active &&
+		    !ics->view_config_overridden) {
+			present = xrt_syscomp_get_frame_stats(s->xsysc, ics->xc, &stats) == XRT_SUCCESS;
+			app_id = ics->client_state.id;
+		}
+	}
+
+	os_mutex_unlock(&s->global_state.lock);
+
+	os_thread_helper_lock(&s->view_scale_change.oth);
+	const float manual = s->view_scale_change.manual_percent;
+	os_thread_helper_unlock(&s->view_scale_change.oth);
+
+	*out_sample = (struct ipc_dynres_sample){
+	    .now_ns = os_monotonic_get_ns(),
+	    .app_present = present,
+	    .app_id = app_id,
+	    .scale_percent = scale,
+	    .start_percent = manual,
+	    .gpu_load = -1.0f,
+	};
+
+	float load = 0.0f;
+	if (u_gpu_load_get(gpu_load, &load)) {
+		out_sample->gpu_load = load;
+	}
+
+	if (!present) {
+		last->valid = false;
+		return;
+	}
+
+	// The first look at this app, or at a new session of it: nothing to compare with yet.
+	const bool same = last->valid && last->app_id == app_id && stats.frame_count >= last->stats.frame_count;
+	if (same) {
+		out_sample->frames = (uint32_t)(stats.frame_count - last->stats.frame_count);
+	}
+
+	if (stats.display_period_ns > 0) {
+		const uint32_t divisor = stats.frame_divisor > 0 ? stats.frame_divisor : 1;
+		out_sample->display_fps =
+		    (float)((double)U_TIME_1S_IN_NS / ((double)stats.display_period_ns * (double)divisor));
+	}
+
+	last->valid = true;
+	last->app_id = app_id;
+	last->stats = stats;
+}
+
+//! Sleep until signalled, but not longer than @p ns. Call with the lock held.
+static void
+dynres_wait_locked(struct os_thread_helper *oth, int64_t ns)
+{
+#ifdef XRT_OS_WINDOWS
+	os_thread_helper_unlock(oth);
+	os_nanosleep(ns);
+	os_thread_helper_lock(oth);
+#else
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += (time_t)(ns / U_TIME_1S_IN_NS);
+	until.tv_nsec += (long)(ns % U_TIME_1S_IN_NS);
+	if (until.tv_nsec >= U_TIME_1S_IN_NS) {
+		until.tv_sec++;
+		until.tv_nsec -= U_TIME_1S_IN_NS;
+	}
+
+	pthread_cond_timedwait(&oth->cond, &oth->mutex, &until);
+#endif
+}
+
+static void *
+dynres_thread(void *ptr)
+{
+	struct ipc_server *s = (struct ipc_server *)ptr;
+	struct os_thread_helper *oth = &s->dynres.oth;
+
+	os_thread_name_self("Dynamic Res");
+
+	struct ipc_dynres dynres = {0};
+	struct dynres_last last = {0};
+	int64_t last_tick_ns = 0;
+
+	// Opened when it is first needed, and kept.
+	struct u_gpu_load *gpu_load = NULL;
+	bool gpu_load_tried = false;
+
+	os_thread_helper_lock(oth);
+
+	while (os_thread_helper_is_running_locked(oth)) {
+		const struct ipc_dynres_settings settings = s->dynres.settings;
+		const bool suspended = s->dynres.suspended;
+
+		// Nothing to do: asleep until that changes, nothing is looked at.
+		if (!settings.enabled || suspended) {
+			U_ZERO(&dynres);
+			U_ZERO(&last);
+			s->dynres.state = settings.enabled ? IPC_DYNRES_STATE_SUSPENDED : IPC_DYNRES_STATE_OFF;
+			s->dynres.fps = 0.0f;
+			s->dynres.load = 0.0f;
+			os_thread_helper_wait_locked(oth);
+			continue;
+		}
+
+		// Woken early by a change of the settings: the look is not due yet.
+		const int64_t since_ns = os_monotonic_get_ns() - last_tick_ns;
+		if (since_ns < IPC_DYNRES_TICK_NS) {
+			dynres_wait_locked(oth, IPC_DYNRES_TICK_NS - since_ns);
+			continue;
+		}
+
+		os_thread_helper_unlock(oth);
+
+		if (!gpu_load_tried) {
+			char name[128] = {0};
+			gpu_load_tried = true;
+			gpu_load = u_gpu_load_create(name, sizeof(name));
+			if (gpu_load != NULL) {
+				IPC_INFO(s, "Dynamic resolution goes by the load of %s.", name);
+			} else {
+				IPC_WARN(s,
+				         "Dynamic resolution does nothing: there is no way to read how busy the GPU "
+				         "is (only NVIDIA's NVML is known).");
+			}
+		}
+
+		struct ipc_dynres_sample sample;
+		struct ipc_dynres_decision decision;
+		dynres_take_sample(s, &last, gpu_load, &sample);
+		last_tick_ns = sample.now_ns;
+		ipc_dynres_tick(&dynres, &settings, false, &sample, &decision);
+
+		if (decision.text[0] != '\0') {
+			IPC_INFO(s, "%s", decision.text);
+		}
+		if (decision.change) {
+			view_scale_request(s, decision.percent, false);
+		}
+
+		os_thread_helper_lock(oth);
+
+		s->dynres.state = dynres.state;
+		s->dynres.fps = dynres.fps;
+		s->dynres.load = dynres.load;
+	}
+
+	os_thread_helper_unlock(oth);
+
+	u_gpu_load_destroy(&gpu_load);
+
+	return NULL;
+}
+
+xrt_result_t
+ipc_server_get_dynamic_resolution(struct ipc_server *s, struct ipc_dynamic_resolution *out_dynres)
+{
+	os_thread_helper_lock(&s->dynres.oth);
+
+	*out_dynres = (struct ipc_dynamic_resolution){
+	    .enabled = s->dynres.settings.enabled,
+	    .suspended = s->dynres.suspended,
+	    .target_fps = s->dynres.settings.target_fps,
+	    .min_percent = s->dynres.settings.min_percent,
+	    .max_percent = s->dynres.settings.max_percent,
+	    .lower_after_s = s->dynres.settings.lower_after_s,
+	    .raise_after_s = s->dynres.settings.raise_after_s,
+	    .gpu_target_percent = s->dynres.settings.gpu_target_percent,
+	    .state = (uint32_t)s->dynres.state,
+	    .fps = s->dynres.fps,
+	    .gpu_load_percent = s->dynres.load * 100.0f,
+	};
+
+	// Before the thread got to say so itself.
+	if (!s->dynres.settings.enabled) {
+		out_dynres->state = (uint32_t)IPC_DYNRES_STATE_OFF;
+	} else if (s->dynres.suspended) {
+		out_dynres->state = (uint32_t)IPC_DYNRES_STATE_SUSPENDED;
+	}
+
+	os_thread_helper_unlock(&s->dynres.oth);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_dynamic_resolution(struct ipc_server *s, const struct ipc_dynamic_resolution *dynres)
+{
+	struct ipc_dynres_settings settings = {
+	    .enabled = dynres->enabled,
+	    .target_fps = dynres->target_fps,
+	    .min_percent = dynres->min_percent,
+	    .max_percent = dynres->max_percent,
+	    .lower_after_s = dynres->lower_after_s,
+	    .raise_after_s = dynres->raise_after_s,
+	    .gpu_target_percent = dynres->gpu_target_percent,
+	};
+
+	if (!ipc_dynres_sanitize_settings(&settings)) {
+		IPC_WARN(s, "Dynamic resolution settings that are not numbers");
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	os_thread_helper_lock(&s->dynres.oth);
+
+	const struct ipc_dynres_settings old = s->dynres.settings;
+	const bool suspended = s->dynres.suspended;
+	s->dynres.settings = settings;
+	os_thread_helper_signal_locked(&s->dynres.oth);
+
+	os_thread_helper_unlock(&s->dynres.oth);
+
+	// A slider that is dragged sets these many times: only turning it on or off is worth a line.
+	if (old.enabled != settings.enabled) {
+		IPC_INFO(s,
+		         "Dynamic resolution %s: target %.0f fps, scale %.0f%% to %.0f%%, lower after %.1f s, raise "
+		         "after %.1f s, GPU up to %.0f%% busy.",
+		         settings.enabled ? "on" : "off", settings.target_fps, settings.min_percent,
+		         settings.max_percent, settings.lower_after_s, settings.raise_after_s,
+		         settings.gpu_target_percent);
+	} else {
+		IPC_DEBUG(s,
+		          "Dynamic resolution settings: target %.0f fps, scale %.0f%% to %.0f%%, lower after %.1f s, "
+		          "raise after %.1f s, GPU up to %.0f%% busy.",
+		          settings.target_fps, settings.min_percent, settings.max_percent, settings.lower_after_s,
+		          settings.raise_after_s, settings.gpu_target_percent);
+	}
+
+	// Turned off: back to the scale that was set by hand. Not while something else has the scale.
+	if (old.enabled && !settings.enabled && !suspended) {
+		os_thread_helper_lock(&s->view_scale_change.oth);
+		const float manual = s->view_scale_change.manual_percent;
+		const float reported = s->view_scale_change.reported_percent;
+		os_thread_helper_unlock(&s->view_scale_change.oth);
+
+		if (manual != reported) {
+			IPC_INFO(s, "Dynamic resolution off: %.0f%% -> %.0f%%, the scale that was set by hand.",
+			         reported, manual);
+			view_scale_request(s, manual, false);
+		}
+	}
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_set_dynamic_resolution_suspended(struct ipc_server *s, bool suspended)
+{
+	os_thread_helper_lock(&s->dynres.oth);
+
+	const bool was = s->dynres.suspended;
+	s->dynres.suspended = suspended;
+	os_thread_helper_signal_locked(&s->dynres.oth);
+
+	os_thread_helper_unlock(&s->dynres.oth);
+
+	if (was != suspended) {
+		IPC_INFO(s, "Dynamic resolution %s.",
+		         suspended ? "suspended: the scale is left alone" : "no longer suspended");
 	}
 
 	return XRT_SUCCESS;

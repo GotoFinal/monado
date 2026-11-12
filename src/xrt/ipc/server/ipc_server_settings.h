@@ -37,6 +37,12 @@ enum ipc_server_setting
 	IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF,
 	//! Refresh rate of the display in Hz, one value.
 	IPC_SERVER_SETTING_REFRESH_RATE,
+	//! Dynamic resolution: on (zero is off), the frame rate to keep and how busy the GPU may get in percent.
+	IPC_SERVER_SETTING_DYNAMIC_RESOLUTION,
+	//! Dynamic resolution: lowest and highest render scale in percent.
+	IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_RANGE,
+	//! Dynamic resolution: seconds before the scale is lowered, and before it is raised.
+	IPC_SERVER_SETTING_DYNAMIC_RESOLUTION_HOLD,
 	IPC_SERVER_SETTING_COUNT,
 };
 

@@ -372,6 +372,23 @@ u_pc_destroy(struct u_pacing_compositor **upc_ptr)
 #define U_PACING_APP_MAX_FRAME_DIVISOR (4)
 
 /*!
+ * How many frames of an app there were so far and what it is paced to, see
+ * @ref u_pacing_app::get_stats. Two readings a moment apart give the frame
+ * rate in between.
+ *
+ * @ingroup aux_pacing
+ */
+struct u_pacing_app_stats
+{
+	//! Frames whose GPU work has finished.
+	uint64_t frame_count;
+	//! The display period the pacer was last told.
+	int64_t display_period_ns;
+	//! The frame divisor in use.
+	uint32_t frame_divisor;
+};
+
+/*!
  * This application pacing helper is designed to schedule the rendering time of
  * clients that submit frames to a compositor, which runs its own render loop
  * that picks latest completed frames for that client.
@@ -515,6 +532,16 @@ struct u_pacing_app
 	 * @param divisor The frame divisor.
 	 */
 	void (*set_frame_divisor)(struct u_pacing_app *upa, uint32_t divisor);
+
+	/*!
+	 * The count of the frames so far, to be called like the marking
+	 * functions (not at the same time as them). Optional, may be NULL,
+	 * use @ref u_pa_get_stats.
+	 *
+	 * @param      upa       App pacer struct.
+	 * @param[out] out_stats The totals.
+	 */
+	void (*get_stats)(struct u_pacing_app *upa, struct u_pacing_app_stats *out_stats);
 };
 
 /*!
@@ -653,6 +680,27 @@ u_pa_set_frame_divisor(struct u_pacing_app *upa, uint32_t divisor)
 	if (upa->set_frame_divisor != NULL) {
 		upa->set_frame_divisor(upa, divisor);
 	}
+}
+
+/*!
+ * @copydoc u_pacing_app::get_stats
+ *
+ * Helper for calling through the function pointer, returns false if the
+ * pacer doesn't keep the count.
+ *
+ * @public @memberof u_pacing_app
+ * @ingroup aux_pacing
+ */
+static inline bool
+u_pa_get_stats(struct u_pacing_app *upa, struct u_pacing_app_stats *out_stats)
+{
+	if (upa->get_stats == NULL) {
+		return false;
+	}
+
+	upa->get_stats(upa, out_stats);
+
+	return true;
 }
 
 /*!

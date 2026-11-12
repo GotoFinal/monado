@@ -146,6 +146,8 @@ add_library(
 	server/ipc_server_handler_swapchain.c
 	server/ipc_server_per_client_thread.c
 	server/ipc_server_process.c
+	server/ipc_server_dynamic_resolution.c
+	server/ipc_server_dynamic_resolution.h
 	server/ipc_server_settings.c
 	server/ipc_server_settings.h
 	server/ipc_server_thread_shutdown.c

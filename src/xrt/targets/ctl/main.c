@@ -51,6 +51,7 @@ typedef enum op_mode
 	MODE_GET_COLOR_GAIN,
 	MODE_SET_COLOR_GAIN,
 	MODE_SUPERSAMPLE_FILTER,
+	MODE_DYNAMIC_RESOLUTION,
 	MODE_SET_COLOR_TEMP,
 } op_mode_t;
 
@@ -754,6 +755,121 @@ supersample_filter(struct ipc_connection *ipc_c, const char *value)
 	return 0;
 }
 
+static const char *
+dynamic_resolution_state_str(uint32_t state)
+{
+	switch (state) {
+	case 0: return "off";
+	case 1: return "suspended";
+	case 2: return "no app renders";
+	case 3: return "settling after a change";
+	case 4: return "steady";
+	case 5: return "GPU bound";
+	case 6: return "below the target, but not GPU bound";
+	case 7: return "GPU has room";
+	case 8: return "does nothing, the GPU's load can not be read";
+	default: return "unknown";
+	}
+}
+
+/*!
+ * Set dynamic resolution up from words with commas in between, or print it
+ * without a value.
+ */
+int
+dynamic_resolution(struct ipc_connection *ipc_c, const char *value)
+{
+	struct ipc_dynamic_resolution dynres = {0};
+	xrt_result_t r = ipc_call_system_get_dynamic_resolution(ipc_c, &dynres);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get the dynamic resolution settings (%d).\n", r);
+		return 1;
+	}
+
+	if (value != NULL) {
+		bool set = false;
+		int suspend = -1;
+
+		char words[256];
+		snprintf(words, sizeof(words), "%s", value);
+
+		char *save = NULL;
+		for (char *word = strtok_r(words, ",", &save); word != NULL; word = strtok_r(NULL, ",", &save)) {
+			float number = 0.0f;
+			char rest = 0;
+
+			if (strcmp(word, "on") == 0 || strcmp(word, "off") == 0) {
+				dynres.enabled = strcmp(word, "on") == 0;
+				set = true;
+			} else if (strcmp(word, "suspend") == 0 || strcmp(word, "resume") == 0) {
+				suspend = strcmp(word, "suspend") == 0;
+			} else if (sscanf(word, "target=%f%c", &number, &rest) == 1) {
+				dynres.target_fps = number;
+				set = true;
+			} else if (sscanf(word, "min=%f%c", &number, &rest) == 1) {
+				dynres.min_percent = number;
+				set = true;
+			} else if (sscanf(word, "max=%f%c", &number, &rest) == 1) {
+				dynres.max_percent = number;
+				set = true;
+			} else if (sscanf(word, "lower-after=%f%c", &number, &rest) == 1) {
+				dynres.lower_after_s = number;
+				set = true;
+			} else if (sscanf(word, "raise-after=%f%c", &number, &rest) == 1) {
+				dynres.raise_after_s = number;
+				set = true;
+			} else if (sscanf(word, "gpu=%f%c", &number, &rest) == 1) {
+				dynres.gpu_target_percent = number;
+				set = true;
+			} else {
+				PE("--dynamic-resolution does not know '%s'. It takes on, off, suspend, resume, "
+				   "target=<fps>, min=<percent>, max=<percent>, lower-after=<seconds>, "
+				   "raise-after=<seconds> and gpu=<percent>.\n",
+				   word);
+				return 1;
+			}
+		}
+
+		if (set) {
+			r = ipc_call_system_set_dynamic_resolution(ipc_c, &dynres);
+			if (r != XRT_SUCCESS) {
+				PE("Failed to set dynamic resolution up (%d).\n", r);
+				return 1;
+			}
+		}
+		if (suspend >= 0) {
+			r = ipc_call_system_set_dynamic_resolution_suspended(ipc_c, suspend != 0);
+			if (r != XRT_SUCCESS) {
+				PE("Failed to %s dynamic resolution (%d).\n", suspend != 0 ? "suspend" : "resume", r);
+				return 1;
+			}
+		}
+
+		r = ipc_call_system_get_dynamic_resolution(ipc_c, &dynres);
+		if (r != XRT_SUCCESS) {
+			PE("Failed to get the dynamic resolution settings (%d).\n", r);
+			return 1;
+		}
+	}
+
+	float scale = 0.0f;
+	ipc_call_system_get_default_view_scale(ipc_c, &scale);
+
+	P("Dynamic resolution %s%s.\n", dynres.enabled ? "on" : "off", dynres.suspended ? ", suspended" : "");
+	P("\ttarget: %g fps\n", dynres.target_fps);
+	P("\trender scale: %g%% to %g%%, now %g%%\n", dynres.min_percent, dynres.max_percent, scale);
+	P("\tlower after: %g s, raise after: %g s\n", dynres.lower_after_s, dynres.raise_after_s);
+	P("\tGPU up to: %g%% busy\n", dynres.gpu_target_percent);
+	if (dynres.fps > 0.0f) {
+		P("\tnow: %s, %.0f fps, GPU %.0f%% busy\n", dynamic_resolution_state_str(dynres.state), dynres.fps,
+		  dynres.gpu_load_percent);
+	} else {
+		P("\tnow: %s\n", dynamic_resolution_state_str(dynres.state));
+	}
+
+	return 0;
+}
+
 int
 set_color_gain(struct ipc_connection *ipc_c, const char *value)
 {
@@ -875,6 +991,7 @@ enum LongOptions
 	OPTION_GET_COLOR_GAIN,
 	OPTION_COLOR_GAIN,
 	OPTION_SUPERSAMPLE_FILTER,
+	OPTION_DYNAMIC_RESOLUTION,
 	OPTION_COLOR_TEMP,
 };
 
@@ -912,6 +1029,7 @@ main(int argc, char *argv[])
 	    {"get-color-gain", no_argument, NULL, OPTION_GET_COLOR_GAIN},
 	    {"color-gain", required_argument, NULL, OPTION_COLOR_GAIN},
 	    {"supersample-filter", optional_argument, NULL, OPTION_SUPERSAMPLE_FILTER},
+	    {"dynamic-resolution", optional_argument, NULL, OPTION_DYNAMIC_RESOLUTION},
 	    {"color-temp", required_argument, NULL, OPTION_COLOR_TEMP},
 	    {NULL, 0, NULL, 0},
 	};
@@ -995,6 +1113,11 @@ main(int argc, char *argv[])
 			op_mode = MODE_SUPERSAMPLE_FILTER;
 			break;
 		}
+		case OPTION_DYNAMIC_RESOLUTION: {
+			value = optarg;
+			op_mode = MODE_DYNAMIC_RESOLUTION;
+			break;
+		}
 		case OPTION_COLOR_GAIN: {
 			value = optarg;
 			op_mode = MODE_SET_COLOR_GAIN;
@@ -1050,6 +1173,12 @@ main(int argc, char *argv[])
 				   "(1000-10000, 6600 = none)\n");
 				PE("    --supersample-filter[=on|off]: Smooth app images rendered above 100%% render "
 				   "scale (no value: print it)\n");
+				PE("    --dynamic-resolution[=<words>]: Let the service change the render scale to "
+				   "keep a frame rate (no value: print it).\n"
+				   "        Words, with commas in between: on, off, suspend, resume, target=<fps>, "
+				   "min=<percent>, max=<percent>,\n"
+				   "        lower-after=<seconds>, raise-after=<seconds>, gpu=<percent the GPU may be "
+				   "busy>\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -1108,6 +1237,7 @@ main(int argc, char *argv[])
 	case MODE_GET_COLOR_GAIN: exit(get_color_gain(&ipc_c)); break;
 	case MODE_SET_COLOR_GAIN: exit(set_color_gain(&ipc_c, value)); break;
 	case MODE_SUPERSAMPLE_FILTER: exit(supersample_filter(&ipc_c, value)); break;
+	case MODE_DYNAMIC_RESOLUTION: exit(dynamic_resolution(&ipc_c, value)); break;
 	case MODE_SET_COLOR_TEMP: exit(set_color_temp(&ipc_c, value)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}

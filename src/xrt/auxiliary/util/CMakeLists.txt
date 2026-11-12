@@ -63,6 +63,8 @@ add_library(
 	u_future.cpp
 	u_generic_callbacks.hpp
 	u_git_tag.h
+	u_gpu_load.c
+	u_gpu_load.h
 	u_hand_tracking.c
 	u_hand_tracking.h
 	u_hand_simulation.c
@@ -158,6 +160,7 @@ target_link_libraries(
 		xrt-external-bcdec
 		aux-includes
 		aux_os
+		${CMAKE_DL_LIBS}
 		aux_math
 	)
 

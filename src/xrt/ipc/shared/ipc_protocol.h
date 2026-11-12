@@ -371,6 +371,45 @@ struct ipc_display_refresh_rates
 };
 
 /*!
+ * Dynamic resolution: the service changes the render scale of the apps by
+ * itself to keep a frame rate, with these settings and this state.
+ *
+ * @ingroup ipc
+ */
+struct ipc_dynamic_resolution
+{
+	bool enabled;
+
+	//! Enabled, but told to keep its hands off the scale for now. Not a setting, not kept.
+	bool suspended;
+
+	//! The frame rate to keep, never taken to be more than the display shows.
+	float target_fps;
+
+	//! Lowest and highest render scale in percent of the pixel count.
+	float min_percent;
+	float max_percent;
+
+	//! How long the frame rate has to be too low before the scale is lowered.
+	float lower_after_s;
+
+	//! How long the GPU has to have room before the scale is raised.
+	float raise_after_s;
+
+	//! How busy the scale may make the GPU, in percent of the time: it is raised up to this.
+	float gpu_target_percent;
+
+	//! Only read: what it makes of the app, enum ipc_dynres_state.
+	uint32_t state;
+
+	//! Only read: the frame rate of the app it goes by, zero if none renders.
+	float fps;
+
+	//! Only read: the share of the time the GPU is busy, in percent.
+	float gpu_load_percent;
+};
+
+/*!
  * Which types of IO to block for a client.
  *
  * @ingroup ipc

@@ -1323,3 +1323,134 @@ mnd_root_get_supersample_filter(mnd_root_t *root, bool *out_enabled)
 
 	return MND_SUCCESS;
 }
+
+static mnd_result_t
+get_dynamic_resolution(mnd_root_t *root, struct ipc_dynamic_resolution *out_dynres)
+{
+	xrt_result_t xret = ipc_call_system_get_dynamic_resolution(&root->ipc_c, out_dynres);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to get the dynamic resolution settings (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_set_dynamic_resolution(mnd_root_t *root,
+                                bool enabled,
+                                float target_fps,
+                                float min_percent,
+                                float max_percent,
+                                float lower_after_s,
+                                float raise_after_s,
+                                float gpu_target_percent)
+{
+	CHECK_NOT_NULL(root);
+
+	const struct ipc_dynamic_resolution dynres = {
+	    .enabled = enabled,
+	    .target_fps = target_fps,
+	    .min_percent = min_percent,
+	    .max_percent = max_percent,
+	    .lower_after_s = lower_after_s,
+	    .raise_after_s = raise_after_s,
+	    .gpu_target_percent = gpu_target_percent,
+	};
+
+	xrt_result_t xret = ipc_call_system_set_dynamic_resolution(&root->ipc_c, &dynres);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Dynamic resolution settings that are not numbers.\n");
+		return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to set dynamic resolution up (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_dynamic_resolution(mnd_root_t *root,
+                                bool *out_enabled,
+                                float *out_target_fps,
+                                float *out_min_percent,
+                                float *out_max_percent,
+                                float *out_lower_after_s,
+                                float *out_raise_after_s,
+                                float *out_gpu_target_percent)
+{
+	CHECK_NOT_NULL(root);
+
+	struct ipc_dynamic_resolution dynres = {0};
+	mnd_result_t ret = get_dynamic_resolution(root, &dynres);
+	if (ret != MND_SUCCESS) {
+		return ret;
+	}
+
+	if (out_enabled != NULL) {
+		*out_enabled = dynres.enabled;
+	}
+	if (out_target_fps != NULL) {
+		*out_target_fps = dynres.target_fps;
+	}
+	if (out_min_percent != NULL) {
+		*out_min_percent = dynres.min_percent;
+	}
+	if (out_max_percent != NULL) {
+		*out_max_percent = dynres.max_percent;
+	}
+	if (out_lower_after_s != NULL) {
+		*out_lower_after_s = dynres.lower_after_s;
+	}
+	if (out_raise_after_s != NULL) {
+		*out_raise_after_s = dynres.raise_after_s;
+	}
+	if (out_gpu_target_percent != NULL) {
+		*out_gpu_target_percent = dynres.gpu_target_percent;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_set_dynamic_resolution_suspended(mnd_root_t *root, bool suspended)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t xret = ipc_call_system_set_dynamic_resolution_suspended(&root->ipc_c, suspended);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!\n"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Failed to suspend dynamic resolution (%d).\n", xret); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_dynamic_resolution_state(mnd_root_t *root,
+                                      bool *out_suspended,
+                                      mnd_dynamic_resolution_state_t *out_state,
+                                      float *out_fps,
+                                      float *out_gpu_load_percent)
+{
+	CHECK_NOT_NULL(root);
+
+	struct ipc_dynamic_resolution dynres = {0};
+	mnd_result_t ret = get_dynamic_resolution(root, &dynres);
+	if (ret != MND_SUCCESS) {
+		return ret;
+	}
+
+	if (out_suspended != NULL) {
+		*out_suspended = dynres.suspended;
+	}
+	if (out_state != NULL) {
+		*out_state = (mnd_dynamic_resolution_state_t)dynres.state;
+	}
+	if (out_fps != NULL) {
+		*out_fps = dynres.fps;
+	}
+	if (out_gpu_load_percent != NULL) {
+		*out_gpu_load_percent = dynres.gpu_load_percent;
+	}
+
+	return MND_SUCCESS;
+}

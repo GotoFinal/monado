@@ -70,7 +70,7 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
 endif()
 if(TARGET ipc_server)
-	list(APPEND tests tests_ipc_thread_shutdown tests_ipc_server_settings)
+	list(APPEND tests tests_ipc_thread_shutdown tests_ipc_server_settings tests_ipc_server_dynamic_resolution)
 endif()
 if(XRT_MODULE_CONSTELLATION_TRACKING)
 	list(APPEND tests tests_constellation_quaternion_manifold)
@@ -217,4 +217,9 @@ if(TARGET ipc_server)
 		tests_ipc_server_settings PRIVATE ../src/xrt/ipc/server/ipc_server_settings.c
 		)
 	target_link_libraries(tests_ipc_server_settings PRIVATE aux_os)
+
+	target_sources(
+		tests_ipc_server_dynamic_resolution
+		PRIVATE ../src/xrt/ipc/server/ipc_server_dynamic_resolution.c
+		)
 endif()

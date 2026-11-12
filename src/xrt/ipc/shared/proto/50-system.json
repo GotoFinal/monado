@@ -199,5 +199,23 @@
 		"in": [
 			{"name": "enabled", "type": "bool"}
 		]
+	},
+
+	"system_get_dynamic_resolution": {
+		"out": [
+			{"name": "dynres", "type": "struct ipc_dynamic_resolution"}
+		]
+	},
+
+	"system_set_dynamic_resolution": {
+		"in": [
+			{"name": "dynres", "type": "struct ipc_dynamic_resolution"}
+		]
+	},
+
+	"system_set_dynamic_resolution_suspended": {
+		"in": [
+			{"name": "suspended", "type": "bool"}
+		]
 	}
 }

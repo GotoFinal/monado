@@ -169,6 +169,9 @@ struct pacing_app
 		int64_t gpu_time_ns;
 	} app; //!< App statistics.
 
+	//! Frames whose GPU work has finished, see @ref u_pacing_app::get_stats.
+	uint64_t done_frame_count;
+
 	struct
 	{
 		//! The last display time that the thing driving this helper got.
@@ -762,6 +765,8 @@ pa_mark_gpu_done(struct u_pacing_app *upa, int64_t frame_id, int64_t when_ns)
 	do_iir_filter(&pa->app.draw_time_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, diff_draw_ns);
 	do_iir_filter(&pa->app.gpu_time_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, diff_gpu_ns);
 
+	pa->done_frame_count++;
+
 	// Write out metrics and tracing data.
 	do_metrics(pa, f, false);
 	do_tracing(pa, f);
@@ -850,6 +855,18 @@ pa_set_frame_divisor(struct u_pacing_app *upa, uint32_t divisor)
 }
 
 static void
+pa_get_stats(struct u_pacing_app *upa, struct u_pacing_app_stats *out_stats)
+{
+	struct pacing_app *pa = pacing_app(upa);
+
+	*out_stats = (struct u_pacing_app_stats){
+	    .frame_count = pa->done_frame_count,
+	    .display_period_ns = pa->last_input.predicted_display_period_ns,
+	    .frame_divisor = get_frame_divisor(pa),
+	};
+}
+
+static void
 pa_destroy(struct u_pacing_app *upa)
 {
 	u_var_remove_root(upa);
@@ -871,6 +888,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 	pa->base.info = pa_info;
 	pa->base.destroy = pa_destroy;
 	pa->base.set_frame_divisor = pa_set_frame_divisor;
+	pa->base.get_stats = pa_get_stats;
 	pa->session_id = session_id;
 	pa->frame_divisor = (int32_t)clamp_frame_divisor(debug_get_num_option_frame_divisor());
 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
