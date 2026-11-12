@@ -279,7 +279,8 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml)
 
 	// Check if a signal handler set the shutdown flag.
 	if (got_shutdown_signal) {
-		U_LOG_I("Got shutdown signal, shutting down.");
+		// Said at the server's log level: who stopped the service is asked for afterwards.
+		IPC_INFO(vs, "Got a shutdown signal (SIGTERM or SIGINT), shutting down.");
 		ipc_server_handle_shutdown_signal(vs);
 		return;
 	}
@@ -287,6 +288,7 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml)
 	for (int i = 0; i < ret; i++) {
 		// If we get data on stdin, stop.
 		if (events[i].data.fd == 0) {
+			IPC_INFO(vs, "Got input on stdin, shutting down.");
 			ipc_server_handle_shutdown_signal(vs);
 			return;
 		}
