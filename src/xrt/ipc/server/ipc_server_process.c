@@ -70,6 +70,13 @@
 DEBUG_GET_ONCE_BOOL_OPTION(exit_when_idle, "IPC_EXIT_WHEN_IDLE", false)
 DEBUG_GET_ONCE_NUM_OPTION(exit_when_idle_delay_ms, "IPC_EXIT_WHEN_IDLE_DELAY_MS", 5000)
 DEBUG_GET_ONCE_LOG_OPTION(ipc_log, "IPC_LOG", U_LOGGING_INFO)
+/*
+ * How long the clients that were asked to exit get to disconnect on shutdown.
+ * Envision's stop button sends SIGTERM and then SIGKILL two seconds later, and
+ * the teardown after the clients takes about half a second: a longer wait gets
+ * the service killed before it has released the devices and the display.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(shutdown_client_wait_ms, "IPC_SHUTDOWN_CLIENT_WAIT_MS", 1000)
 DEBUG_GET_ONCE_FLOAT_OPTION(app_view_scale_percent, "XRT_COMPOSITOR_APP_VIEW_SCALE_PERCENT", 100.0f)
 DEBUG_GET_ONCE_NUM_OPTION(app_frame_divisor, "U_PACING_APP_FRAME_DIVISOR", 1)
 DEBUG_GET_ONCE_FLOAT_OPTION(view_scale_dip_percent, "IPC_VIEW_SCALE_DIP_PERCENT", 6.25f)
@@ -516,6 +523,9 @@ error:
 static void
 shutdown_clients(struct ipc_server *s)
 {
+	// The clients asked to exit, the only ones worth waiting for.
+	bool asked[IPC_MAX_CLIENTS] = {false};
+
 	os_mutex_lock(&s->global_state.lock);
 	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
 		struct ipc_thread *it = &s->threads[i];
@@ -526,8 +536,8 @@ shutdown_clients(struct ipc_server *s)
 		if (ics->client_state.info.immediate_disconnect) {
 			// instantly disconnect clients with this flag
 			// some clients (e.g. libmonado) have no session or event polling to respond to an exit request
-			U_LOG_I("Disconnecting client (Client %d): %s", ics->client_state.id,
-			        ics->client_state.info.application_name);
+			IPC_INFO(s, "Disconnecting client (Client %d): %s", ics->client_state.id,
+			         ics->client_state.info.application_name);
 			it->state = IPC_THREAD_STOPPING;
 			continue;
 		}
@@ -535,28 +545,43 @@ shutdown_clients(struct ipc_server *s)
 		if (it->state == IPC_THREAD_READY || it->state == IPC_THREAD_STOPPING || ics->xs == NULL)
 			continue;
 
-		U_LOG_I("Requesting application %s exit", ics->client_state.info.application_name);
+		IPC_INFO(s, "Requesting application %s exit", ics->client_state.info.application_name);
 		xrt_result_t xret = xrt_session_request_exit(ics->xs);
 		if (xret != XRT_SUCCESS) {
 			U_LOG_E("Failed to request exit for %s!", ics->client_state.info.application_name);
+			continue;
 		}
+		asked[i] = true;
 	}
 	os_mutex_unlock(&s->global_state.lock);
 
-	uint32_t connected_client_count = 0;
-	int64_t end = os_monotonic_get_ns() + (int64_t)3 * U_TIME_1S_IN_NS;
-	while (os_monotonic_get_ns() < end) {
+	/*
+	 * A client without a session was not told anything and stays until it
+	 * is cut off below, waiting for it only uses up the time there is.
+	 */
+	int64_t wait_ms = (int64_t)debug_get_num_option_shutdown_client_wait_ms();
+	uint32_t still_connected = 0;
+	int64_t end = os_monotonic_get_ns() + wait_ms * U_TIME_1MS_IN_NS;
+	while (true) {
+		still_connected = 0;
 		os_mutex_lock(&s->global_state.lock);
-		connected_client_count = s->global_state.connected_client_count;
+		for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+			enum ipc_thread_state state = s->threads[i].state;
+			if (asked[i] && (state == IPC_THREAD_STARTING || state == IPC_THREAD_RUNNING)) {
+				still_connected++;
+			}
+		}
 		os_mutex_unlock(&s->global_state.lock);
 
-		if (connected_client_count == 0)
+		if (still_connected == 0 || os_monotonic_get_ns() >= end) {
 			break;
+		}
 		os_nanosleep((int64_t)10 * U_TIME_1MS_IN_NS);
 	}
 
-	if (connected_client_count != 0) {
-		U_LOG_W("%" PRIx32 " clients still connected after shutdown timeout!", connected_client_count);
+	if (still_connected != 0) {
+		IPC_WARN(s, "%u client(s) asked to exit are still connected after %" PRIi64 " ms, disconnecting them.",
+		         still_connected, wait_ms);
 	}
 
 	ipc_server_stop_and_join_client_threads(s);
