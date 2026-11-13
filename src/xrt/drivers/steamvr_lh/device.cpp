@@ -330,7 +330,10 @@ ControllerDevice::ControllerDevice(vr::PropertyContainerHandle_t handle, const D
 	this->xrt_device::notify_chirality =
 	    &device_bouncer<ControllerDevice, &ControllerDevice::notify_chirality, xrt_result_t>;
 
+	this->xrt_device::power_off = &device_bouncer<ControllerDevice, &ControllerDevice::power_off, xrt_result_t>;
+
 	this->supported.notify_chirality = true;
+	this->supported.power_off = true;
 
 	this->inputs_map["/skeleton/hand/left"] = &hand_tracking_inputs[XRT_HAND_LEFT];
 	this->inputs_map["/skeleton/hand/right"] = &hand_tracking_inputs[XRT_HAND_RIGHT];
@@ -1130,6 +1133,16 @@ ControllerDevice::get_tracked_pose(xrt_input_name name, uint64_t at_timestamp_ns
 	DEV_DEBUG("controller %u: GET_POSITION (%f %f %f) GET_ORIENTATION (%f, %f, %f, %f)", name, p->position.x,
 	          p->position.y, p->position.z, p->orientation.x, p->orientation.y, p->orientation.z, p->orientation.w);
 
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ControllerDevice::power_off()
+{
+	// Only the frame thread calls into the driver, which it also unloads and loads again: leave it a
+	// note, see Context::process_power_off_requests.
+	this->power_off_requested.store(true);
+	ctx->power_off_pending.store(true);
 	return XRT_SUCCESS;
 }
 

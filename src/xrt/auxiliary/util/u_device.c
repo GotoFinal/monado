@@ -647,6 +647,7 @@ u_device_populate_function_pointers(struct xrt_device *xdev,
 	xdev->get_tracking_state = u_device_ni_get_tracking_state;
 	xdev->get_brightness = u_device_ni_get_brightness;
 	xdev->set_brightness = u_device_ni_set_brightness;
+	xdev->power_off = u_device_ni_power_off;
 	xdev->get_compositor_info = u_device_ni_get_compositor_info;
 	xdev->begin_feature = u_device_ni_begin_feature;
 	xdev->end_feature = u_device_ni_end_feature;

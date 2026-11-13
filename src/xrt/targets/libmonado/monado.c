@@ -683,6 +683,7 @@ mnd_root_get_device_info_bool(mnd_root_t *root, uint32_t device_index, mnd_prope
 	case MND_PROPERTY_SUPPORTS_POSITION_BOOL: *out_bool = device_info->supported.position_tracking; break;
 	case MND_PROPERTY_SUPPORTS_ORIENTATION_BOOL: *out_bool = device_info->supported.orientation_tracking; break;
 	case MND_PROPERTY_SUPPORTS_BRIGHTNESS_BOOL: *out_bool = device_info->supported.brightness_control; break;
+	case MND_PROPERTY_SUPPORTS_POWER_OFF_BOOL: *out_bool = device_info->supported.power_off; break;
 	default: PE("Is not a valid boolean property (%u)", prop); return MND_ERROR_INVALID_PROPERTY;
 	}
 
@@ -721,6 +722,21 @@ mnd_root_get_device_info_u32(mnd_root_t *root, uint32_t device_index, mnd_proper
 		PE("Could not find tracking origin IPC ID in origins list '%u'!\n",
 		   device_info->tracking_origin_ipc_id);
 		return MND_ERROR_INVALID_VALUE;
+	case MND_PROPERTY_DEVICE_TYPE_U32:
+		switch (device_info->device_type) {
+		case XRT_DEVICE_TYPE_HMD: *out_u32 = MND_DEVICE_TYPE_HMD; break;
+		case XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER: *out_u32 = MND_DEVICE_TYPE_RIGHT_HAND_CONTROLLER; break;
+		case XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER: *out_u32 = MND_DEVICE_TYPE_LEFT_HAND_CONTROLLER; break;
+		case XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER: *out_u32 = MND_DEVICE_TYPE_ANY_HAND_CONTROLLER; break;
+		case XRT_DEVICE_TYPE_GAMEPAD: *out_u32 = MND_DEVICE_TYPE_GAMEPAD; break;
+		case XRT_DEVICE_TYPE_GENERIC_TRACKER: *out_u32 = MND_DEVICE_TYPE_GENERIC_TRACKER; break;
+		case XRT_DEVICE_TYPE_HAND_TRACKER: *out_u32 = MND_DEVICE_TYPE_HAND_TRACKER; break;
+		case XRT_DEVICE_TYPE_EYE_TRACKER: *out_u32 = MND_DEVICE_TYPE_EYE_TRACKER; break;
+		case XRT_DEVICE_TYPE_FACE_TRACKER: *out_u32 = MND_DEVICE_TYPE_FACE_TRACKER; break;
+		case XRT_DEVICE_TYPE_BODY_TRACKER: *out_u32 = MND_DEVICE_TYPE_BODY_TRACKER; break;
+		default: *out_u32 = MND_DEVICE_TYPE_UNKNOWN; break;
+		}
+		return MND_SUCCESS;
 	default: PE("Is not a valid u32 property (%u)", prop); return MND_ERROR_INVALID_PROPERTY;
 	}
 
@@ -987,6 +1003,30 @@ mnd_root_get_device_tracking_state(mnd_root_t *root, uint32_t device_index, bool
 	xrt_result_t xret = ipc_call_device_get_tracking_state(&root->ipc_c, device_id, out_connected, out_tracking);
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_power_off_device(mnd_root_t *root, uint32_t device_index)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_DEVICE_INDEX(device_index);
+
+	const struct ipc_device_info *device_info = &root->device_infos[device_index];
+
+	if (!device_info->supported.power_off) {
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	}
+
+	// The IPC call takes the service's device id, not our list index.
+	uint32_t device_id = root->device_list.devices[device_index].id;
+
+	xrt_result_t xret = ipc_call_device_power_off(&root->ipc_c, device_id);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_FEATURE_NOT_SUPPORTED: return MND_ERROR_UNSUPPORTED_OPERATION;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}

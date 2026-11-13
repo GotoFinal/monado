@@ -39,6 +39,7 @@ typedef enum op_mode
 	MODE_SET_BRIGHTNESS,
 	MODE_SET_CONTROLLER_FREEZE,
 	MODE_HOLD_POSE,
+	MODE_POWER_OFF,
 	MODE_LIST_REFRESH_RATES,
 	MODE_GET_REFRESH_RATE,
 	MODE_SET_REFRESH_RATE,
@@ -265,6 +266,29 @@ hold_pose_when_off(struct ipc_connection *ipc_c, const char *value)
 	}
 
 	P("Powered-off controllers %s.\n", hold ? "hold their last pose" : "report untracked");
+	return 0;
+}
+
+int
+power_off_device(struct ipc_connection *ipc_c, int device_id)
+{
+	if (device_id < 0) {
+		PE("Not a device id: %d\n", device_id);
+		return 1;
+	}
+
+	xrt_result_t r = ipc_call_device_power_off(ipc_c, (uint32_t)device_id);
+	if (r == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+		PE("Device %d can't be turned off.\n", device_id);
+		return 1;
+	}
+	if (r != XRT_SUCCESS) {
+		PE("Failed to turn off device %d.\n", device_id);
+		return 1;
+	}
+
+	P("Turning off device %d.\n", device_id);
+
 	return 0;
 }
 
@@ -979,6 +1003,7 @@ enum LongOptions
 	OPTION_FREEZE,
 	OPTION_UNFREEZE,
 	OPTION_HOLD_POSE,
+	OPTION_POWER_OFF,
 	OPTION_LIST_REFRESH_RATES,
 	OPTION_GET_REFRESH_RATE,
 	OPTION_SET_REFRESH_RATE,
@@ -1020,6 +1045,7 @@ main(int argc, char *argv[])
 	    {"freeze", required_argument, NULL, OPTION_FREEZE},
 	    {"unfreeze", required_argument, NULL, OPTION_UNFREEZE},
 	    {"hold-pose", optional_argument, NULL, OPTION_HOLD_POSE},
+	    {"power-off", required_argument, NULL, OPTION_POWER_OFF},
 	    {"get-scale", no_argument, NULL, OPTION_GET_SCALE},
 	    {"set-scale", required_argument, NULL, OPTION_SET_SCALE},
 	    {"scale-client", required_argument, NULL, OPTION_SCALE_CLIENT},
@@ -1074,6 +1100,11 @@ main(int argc, char *argv[])
 			s_val = atoi(optarg);
 			freeze_val = false;
 			op_mode = MODE_SET_CONTROLLER_FREEZE;
+			break;
+		}
+		case OPTION_POWER_OFF: {
+			device_val = atoi(optarg);
+			op_mode = MODE_POWER_OFF;
 			break;
 		}
 		case OPTION_HOLD_POSE: {
@@ -1152,6 +1183,8 @@ main(int argc, char *argv[])
 				PE("    --unfreeze <id>: Resume live controller tracking for a client\n");
 				PE("    --hold-pose[=on|off]: Whether powered-off controllers hold their last pose "
 				   "(no value: print the current mode)\n");
+				PE("    --power-off <id>: Turn a wireless controller or tracker off (the device id "
+				   "from the list)\n");
 				PE("    --list-refresh-rates: List the supported display refresh rates (Hz)\n");
 				PE("    --get-refresh-rate: Print the current display refresh rate (Hz)\n");
 				PE("    --set-refresh-rate <hz>: Switch the display refresh rate, no OpenXR session "
@@ -1228,6 +1261,7 @@ main(int argc, char *argv[])
 	case MODE_SET_BRIGHTNESS: exit(set_brightness(&ipc_c, device_val, brightness)); break;
 	case MODE_SET_CONTROLLER_FREEZE: exit(set_controller_freeze(&ipc_c, s_val, freeze_val)); break;
 	case MODE_HOLD_POSE: exit(hold_pose_when_off(&ipc_c, hold_pose)); break;
+	case MODE_POWER_OFF: exit(power_off_device(&ipc_c, device_val)); break;
 	case MODE_GET_SCALE: exit(get_scale(&ipc_c)); break;
 	case MODE_SET_SCALE: exit(set_scale(&ipc_c, value)); break;
 	case MODE_SCALE_CLIENT: exit(scale_client(&ipc_c, s_val, value)); break;

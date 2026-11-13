@@ -204,6 +204,7 @@ Context::create(const std::string &steam_install,
 			// that RunFrame() triggers below (see process_pending_additions).
 			ctx->process_pending_additions();
 			ctx->process_system_buttons();
+			ctx->process_power_off_requests();
 			if (debug_get_bool_option_lh_debug_cmd()) {
 				ctx->run_debug_command();
 			}
@@ -725,6 +726,43 @@ Context::recover_lost_hmd()
 	// Otherwise try again, less and less often.
 	r.present_last_check = false;
 	r.next_check = std::chrono::steady_clock::now() + std::chrono::seconds(std::min(5 * r.attempts, 30));
+}
+
+void
+Context::process_power_off_requests()
+{
+	if (!this->power_off_pending.exchange(false)) {
+		return;
+	}
+
+	struct Request
+	{
+		vr::ITrackedDeviceServerDriver *driver;
+		std::string serial;
+	};
+	std::vector<Request> requests;
+	{
+		std::lock_guard lk(this->devices_mut);
+		for (ControllerDevice *dev : this->controller) {
+			if (dev == nullptr || !dev->power_off_requested.exchange(false)) {
+				continue;
+			}
+			// No driver object while the device has not come back after a driver reload.
+			vr::ITrackedDeviceServerDriver *driver = dev->get_driver();
+			if (driver == nullptr || !dev->connected.load(std::memory_order_relaxed)) {
+				CTX_INFO("Asked to turn off %s, which is off already", dev->serial);
+				continue;
+			}
+			requests.push_back({driver, dev->serial});
+		}
+	}
+
+	// Never call into the driver with `devices_mut` held, see setup_hmd. The driver objects stay until
+	// the driver is reloaded, which only this thread does.
+	for (const Request &r : requests) {
+		CTX_INFO("Turning off %s", r.serial.c_str());
+		r.driver->EnterStandby();
+	}
 }
 
 void

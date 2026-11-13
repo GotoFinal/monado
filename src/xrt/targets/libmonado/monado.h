@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 15
+#define MND_API_VERSION_MINOR 16
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -100,9 +100,41 @@ typedef enum mnd_property
 	//! Supported in version 1.5.0 and above. Supported by devices.
 	MND_PROPERTY_SUPPORTS_BRIGHTNESS_BOOL = 5,
 
+	//! Supported in version 1.16.0 and above. Supported by devices: it can be
+	//! turned off with @ref mnd_root_power_off_device.
+	MND_PROPERTY_SUPPORTS_POWER_OFF_BOOL = 6,
+
+	//! Supported in version 1.16.0 and above. Supported by devices: what kind
+	//! of device it is, a @ref mnd_device_type_t.
+	MND_PROPERTY_DEVICE_TYPE_U32 = 7,
+
 	//! Supported in version 1.8.0 and above. Supported by clients.
 	MND_PROPERTY_SUPPORTS_VIEW_CONFIGURATION_CHANGE_BOOL = 100,
 } mnd_property_t;
+
+/*!
+ * What kind of device a device is, the value of
+ * @ref MND_PROPERTY_DEVICE_TYPE_U32. The name of a device (the id from
+ * @ref mnd_root_get_device_info) is a model, and those ids move when models are
+ * added; this is what tells a controller from a tracker.
+ *
+ * Supported in version 1.16 and above.
+ */
+typedef enum mnd_device_type
+{
+	MND_DEVICE_TYPE_UNKNOWN = 0,
+	MND_DEVICE_TYPE_HMD = 1,
+	MND_DEVICE_TYPE_RIGHT_HAND_CONTROLLER = 2,
+	MND_DEVICE_TYPE_LEFT_HAND_CONTROLLER = 3,
+	//! A hand controller that is not for one hand, or not known yet for which.
+	MND_DEVICE_TYPE_ANY_HAND_CONTROLLER = 4,
+	MND_DEVICE_TYPE_GAMEPAD = 5,
+	MND_DEVICE_TYPE_GENERIC_TRACKER = 6,
+	MND_DEVICE_TYPE_HAND_TRACKER = 7,
+	MND_DEVICE_TYPE_EYE_TRACKER = 8,
+	MND_DEVICE_TYPE_FACE_TRACKER = 9,
+	MND_DEVICE_TYPE_BODY_TRACKER = 10,
+} mnd_device_type_t;
 
 /*!
  * Opaque type for libmonado state
@@ -770,6 +802,26 @@ mnd_root_get_device_battery_status(
  */
 mnd_result_t
 mnd_root_get_device_tracking_state(mnd_root_t *root, uint32_t device_index, bool *out_connected, bool *out_tracking);
+
+/*!
+ * Turn a device off: a wireless controller or tracker, as its own power
+ * button would. It stays in the device list (see
+ * @ref mnd_root_get_device_tracking_state) and comes back when it is switched
+ * on again. Returns once the service has taken the request, the device goes
+ * dark a moment later. Nothing happens to a device that is off already.
+ *
+ * Whether a device can be turned off: @ref MND_PROPERTY_SUPPORTS_POWER_OFF_BOOL.
+ *
+ * Supported in version 1.16 and above.
+ *
+ * @param root          The libmonado state.
+ * @param device_index  Index of the device.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         device can't be turned off.
+ */
+mnd_result_t
+mnd_root_power_off_device(mnd_root_t *root, uint32_t device_index);
 
 /*!
  * Get where a device is right now: the pose of its first pose input (the head

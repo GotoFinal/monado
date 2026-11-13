@@ -263,6 +263,12 @@
 		]
 	},
 
+	"device_power_off": {
+		"in": [
+			{"name": "id", "type": "uint32_t"}
+		]
+	},
+
 	"device_get_primary_pose": {
 		"in": [
 			{"name": "id", "type": "uint32_t"},

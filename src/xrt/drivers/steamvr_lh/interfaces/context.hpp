@@ -135,6 +135,11 @@ private:
 	void
 	process_system_buttons();
 
+	//! Put the controllers and trackers asked to turn off (ControllerDevice::power_off) in standby. Frame
+	//! thread only.
+	void
+	process_power_off_requests();
+
 	//! Development aid (LH_DEBUG_CMD=1): run a command dropped into $XDG_RUNTIME_DIR/monado-lh-debug-cmd.
 	void
 	run_debug_command();
@@ -206,6 +211,8 @@ public:
 	 * the builder installs its callback.
 	 */
 	std::vector<class ControllerDevice *> unpublished;
+	//! A controller has ControllerDevice::power_off_requested set, so the frame thread only looks then.
+	std::atomic<bool> power_off_pending{false};
 	//! Set when the builder stops hotplug for teardown (`devices_mut`): no new devices are created after
 	//! that, they would keep the context (and the lighthouse driver) alive past the system.
 	bool hotplug_closed{false};

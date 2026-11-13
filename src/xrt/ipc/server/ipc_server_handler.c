@@ -2994,6 +2994,17 @@ ipc_handle_device_get_tracking_state(volatile struct ipc_client_state *ics,
 }
 
 xrt_result_t
+ipc_handle_device_power_off(volatile struct ipc_client_state *ics, uint32_t id)
+{
+	struct xrt_device *xdev = NULL;
+	GET_XDEV_OR_RETURN(ics, id, xdev);
+
+	IPC_INFO(ics->server, "Client %u asked to turn off device %u (%s)", ics->client_state.id, id, xdev->str);
+
+	return xrt_device_power_off(xdev);
+}
+
+xrt_result_t
 ipc_handle_device_get_primary_pose(volatile struct ipc_client_state *ics,
                                    uint32_t id,
                                    int64_t at_timestamp,

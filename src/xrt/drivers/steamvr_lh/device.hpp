@@ -410,6 +410,13 @@ public:
 	void
 	init_output();
 
+	//! Maps to @ref xrt_device::power_off: has the frame thread put the device in standby.
+	xrt_result_t
+	power_off();
+
+	//! Set by power_off(), taken by Context::process_power_off_requests on the frame thread.
+	std::atomic<bool> power_off_requested{false};
+
 protected:
 	void
 	generate_palm_pose_offset(std::span<const vr::VRBoneTransform_t> bones, xrt_hand hand);

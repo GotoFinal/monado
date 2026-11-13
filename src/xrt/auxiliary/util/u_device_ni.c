@@ -211,6 +211,13 @@ u_device_ni_set_brightness(struct xrt_device *xdev, float brightness, bool relat
 }
 
 xrt_result_t
+u_device_ni_power_off(struct xrt_device *xdev)
+{
+	E(power_off);
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+xrt_result_t
 u_device_ni_get_compositor_info(struct xrt_device *xdev,
                                 const struct xrt_device_compositor_mode *mode,
                                 struct xrt_device_compositor_info *out_info)

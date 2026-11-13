@@ -322,6 +322,8 @@ struct xrt_device_supported
 	//! Fork addition: @ref xrt_device::get_tracking_state is implemented.
 	bool tracking_state;
 	bool brightness_control;
+	//! Fork addition: @ref xrt_device::power_off is implemented.
+	bool power_off;
 	bool compositor_info;
 	bool notify_chirality;
 
@@ -758,6 +760,20 @@ struct xrt_device
 	xrt_result_t (*set_brightness)(struct xrt_device *xdev, float brightness, bool relative);
 
 	/*!
+	 * @brief Turn the physical device off (a wireless controller or tracker).
+	 *
+	 * Fork addition. Only valid when @ref xrt_device_supported::power_off is
+	 * set. The device stays in the system, as one that was switched off by
+	 * hand does, and comes back when it is switched on again. Returns once
+	 * the request is taken, the device goes dark a moment later (see
+	 * @ref xrt_device::get_tracking_state). Nothing happens to a device that
+	 * is off already.
+	 *
+	 * @param[in] xdev The device.
+	 */
+	xrt_result_t (*power_off)(struct xrt_device *xdev);
+
+	/*!
 	 * @brief Gets the compositor info for a device for the given mode.
 	 *
 	 * This function should never block, and never wait on congested locks.
@@ -1174,6 +1190,25 @@ XRT_NONNULL_ALL static inline xrt_result_t
 xrt_device_set_brightness(struct xrt_device *xdev, float brightness, bool relative)
 {
 	return xdev->set_brightness(xdev, brightness, relative);
+}
+
+/*!
+ * Helper function for @ref xrt_device::power_off.
+ *
+ * Returns @ref XRT_ERROR_FEATURE_NOT_SUPPORTED for devices that can't be
+ * turned off.
+ *
+ * @copydoc xrt_device::power_off
+ *
+ * @public @memberof xrt_device
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_device_power_off(struct xrt_device *xdev)
+{
+	if (!xdev->supported.power_off || xdev->power_off == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	return xdev->power_off(xdev);
 }
 
 /*!

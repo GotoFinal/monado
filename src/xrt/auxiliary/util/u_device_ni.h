@@ -236,6 +236,14 @@ xrt_result_t
 u_device_ni_set_brightness(struct xrt_device *xdev, float brightness, bool relative);
 
 /*!
+ * Not implemented function for @ref xrt_device::power_off.
+ *
+ * @ingroup aux_util
+ */
+xrt_result_t
+u_device_ni_power_off(struct xrt_device *xdev);
+
+/*!
  * Not implemented function for @ref xrt_device::get_compositor_info.
  *
  * @ingroup aux_util
