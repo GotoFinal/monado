@@ -30,6 +30,7 @@
 #include "util/u_truncate_printf.h"
 
 #include "shared/ipc_utils.h"
+#include "shared/ipc_shmem.h"
 #include "shared/ipc_protocol.h"
 #include "client/ipc_client_connection.h"
 
@@ -446,9 +447,14 @@ err_fini:
 void
 ipc_client_connection_fini(struct ipc_connection *ipc_c)
 {
+	// Unmap and close the shared memory here so every user of the connection frees it, libmonado
+	// included: it only calls this, and a client polling the service leaked one fd and mapping
+	// per connection until it hit its fd limit.
 	if (ipc_c->ism_handle != XRT_SHMEM_HANDLE_INVALID) {
-		/// @todo how to tear down the shared memory?
+		ipc_shmem_destroy(&ipc_c->ism_handle, (void **)&ipc_c->ism, sizeof(struct ipc_shared_memory));
+		ipc_c->ism_handle = XRT_SHMEM_HANDLE_INVALID;
 	}
+	ipc_c->ism = NULL;
 	ipc_message_channel_close(&ipc_c->imc);
 	os_mutex_destroy(&ipc_c->mutex);
 
