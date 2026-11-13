@@ -872,6 +872,7 @@ mnd_root_set_reference_space_offset(mnd_root_t *root, mnd_reference_space_type_t
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;
 	case XRT_ERROR_RECENTERING_NOT_SUPPORTED: return MND_ERROR_RECENTERING_NOT_SUPPORTED;
+	case XRT_ERROR_INVALID_ARGUMENT: PE("Offset not finite or its rotation has no length.\n"); return MND_ERROR_INVALID_VALUE;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}
@@ -910,6 +911,7 @@ mnd_root_set_tracking_origin_offset(mnd_root_t *root, uint32_t origin_index, con
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;
+	case XRT_ERROR_INVALID_ARGUMENT: PE("Offset not finite or its rotation has no length.\n"); return MND_ERROR_INVALID_VALUE;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}

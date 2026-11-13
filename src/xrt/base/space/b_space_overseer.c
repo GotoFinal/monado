@@ -284,6 +284,30 @@ update_offset_write_locked(struct u_space *us, const struct xrt_pose *new_offset
 }
 
 /*!
+ * Checks an offset handed in from outside (libmonado, IPC) and normalizes its
+ * rotation. The offset ends up in the pose of every app, so a non-finite one or
+ * a zero-length rotation is refused instead: the app would get NaN poses and
+ * the runtime rejects those again when the app submits its frame.
+ */
+static bool
+sanitize_offset(const struct xrt_pose *offset, struct xrt_pose *out_offset)
+{
+	const struct xrt_quat *q = &offset->orientation;
+	float len_sq = q->x * q->x + q->y * q->y + q->z * q->z + q->w * q->w;
+
+	if (!math_vec3_validate(&offset->position) || !isfinite(len_sq) || len_sq < 1e-6f) {
+		U_LOG_W("Refusing offset: position (%f %f %f), orientation (%f %f %f %f)", offset->position.x,
+		        offset->position.y, offset->position.z, q->x, q->y, q->z, q->w);
+		return false;
+	}
+
+	*out_offset = *offset;
+	math_quat_normalize(&out_offset->orientation);
+
+	return true;
+}
+
+/*!
  * Returns the offset for an offset space or an identity pose, it's valid to
  * call on all spaces.
  */
@@ -1247,10 +1271,16 @@ unlock:
 static xrt_result_t
 set_tracking_origin_offset(struct xrt_space_overseer *xso,
                            struct xrt_tracking_origin *xto,
-                           const struct xrt_pose *offset)
+                           const struct xrt_pose *in_offset)
 {
 	struct b_space_overseer *uso = b_space_overseer(xso);
 	xrt_result_t xret = XRT_SUCCESS;
+
+	struct xrt_pose clean;
+	if (!sanitize_offset(in_offset, &clean)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	const struct xrt_pose *offset = &clean;
 
 	pthread_rwlock_wrlock(&uso->lock);
 
@@ -1293,7 +1323,7 @@ unlock:
 static xrt_result_t
 set_reference_space_offset(struct xrt_space_overseer *xso,
                            enum xrt_reference_space_type type,
-                           const struct xrt_pose *offset)
+                           const struct xrt_pose *in_offset)
 {
 	if (type == XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR) {
 		// LOCAL_FLOOR is calculated from LOCAL and STAGE
@@ -1305,6 +1335,12 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
 	if (uso->can_do_local_spaces_recenter) {
 		return XRT_ERROR_RECENTERING_NOT_SUPPORTED;
 	}
+
+	struct xrt_pose clean;
+	if (!sanitize_offset(in_offset, &clean)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	const struct xrt_pose *offset = &clean;
 
 	xrt_result_t xret = XRT_SUCCESS;
 
