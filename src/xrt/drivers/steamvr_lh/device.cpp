@@ -1275,9 +1275,13 @@ HmdDevice::compute_distortion(uint32_t view, float u, float v, xrt_uv_triplet *o
 		return XRT_ERROR_POSE_NOT_ACTIVE; // The lighthouse driver is being reloaded.
 	}
 	vr::DistortionCoordinates_t coords = display->ComputeDistortion(eye, u, v);
-	out_result->r = {coords.rfRed[0], coords.rfRed[1]};
-	out_result->g = {coords.rfGreen[0], coords.rfGreen[1]};
-	out_result->b = {coords.rfBlue[0], coords.rfBlue[1]};
+
+	// Into the view of distortion.fov, which may be wider than the driver's own (LH_FOV_MARGIN_DEG).
+	const xrt_vec2 s = this->hmd_parts->uv_scale[view];
+	const xrt_vec2 o = this->hmd_parts->uv_offset[view];
+	out_result->r = {coords.rfRed[0] * s.x + o.x, coords.rfRed[1] * s.y + o.y};
+	out_result->g = {coords.rfGreen[0] * s.x + o.x, coords.rfGreen[1] * s.y + o.y};
+	out_result->b = {coords.rfBlue[0] * s.x + o.x, coords.rfBlue[1] * s.y + o.y};
 	return XRT_SUCCESS;
 }
 
@@ -1902,6 +1906,12 @@ HmdDevice::init_vive_pro_2(struct xrt_prober *xp)
 
 	htc_config_get_fov(&config->base, 0, &this->hmd_parts->base.distortion.fov[0]);
 	htc_config_get_fov(&config->base, 1, &this->hmd_parts->base.distortion.fov[1]);
+
+	// Its own field of view, not the driver's one that LH_FOV_MARGIN_DEG may have widened.
+	for (int i = 0; i < 2; i++) {
+		this->hmd_parts->uv_scale[i] = {1.0f, 1.0f};
+		this->hmd_parts->uv_offset[i] = {0.0f, 0.0f};
+	}
 
 	this->supported.brightness_control = true;
 	this->supported.presence = true;

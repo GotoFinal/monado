@@ -281,6 +281,14 @@ public:
 		xrt_hmd_parts base{};
 		//! Replaced when the HMD is reactivated (see set_display), read by compute_distortion.
 		std::atomic<vr::IVRDisplayComponent *> display{nullptr};
+
+		/*!
+		 * Per view: from the UV of the driver's ComputeDistortion, which is in the view of its
+		 * GetProjectionRaw, to the UV of base.distortion.fov, when that is wider (LH_FOV_MARGIN_DEG):
+		 * uv * scale + offset. Set once in setup_hmd, the identity without a margin.
+		 */
+		xrt_vec2 uv_scale[2]{{1.0f, 1.0f}, {1.0f, 1.0f}};
+		xrt_vec2 uv_offset[2]{{0.0f, 0.0f}, {0.0f, 0.0f}};
 	};
 
 	struct AnalogGainRange

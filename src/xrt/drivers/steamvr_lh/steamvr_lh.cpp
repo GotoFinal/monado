@@ -109,6 +109,8 @@ static std::string g_lh_lib_path;
 DEBUG_GET_ONCE_BOOL_OPTION(lh_load_slimevr, "LH_LOAD_SLIMEVR", false)
 DEBUG_GET_ONCE_NUM_OPTION(lh_discover_wait_ms, "LH_DISCOVER_WAIT_MS", 3000)
 DEBUG_GET_ONCE_FLOAT_OPTION(lh_stick_deadzone, "LH_STICK_DEADZONE", 0)
+// Degrees added to every side of the HMD's field of view (0 = the driver's own), see widen_fov.
+DEBUG_GET_ONCE_FLOAT_OPTION(lh_fov_margin_deg, "LH_FOV_MARGIN_DEG", 0)
 
 static constexpr size_t MAX_CONTROLLERS = 16;
 
@@ -284,6 +286,122 @@ Context::GetDriverHandle()
 }
 
 
+/*
+ * The panel's edges against the field of view, from the driver's ComputeDistortion in the view of its
+ * GetProjectionRaw (fov). A pixel of the panel that lands outside the view shows nothing of the app's
+ * image: black. Logged in degrees for each side, at the middle of the edge and at its farthest point
+ * (towards a corner), positive past the field of view.
+ */
+static void
+log_panel_coverage(u_logging_level log_level, vr::IVRDisplayComponent *display, uint32_t view, const xrt_fov &fov)
+{
+	const double tl = tan((double)fov.angle_left);
+	const double tr = tan((double)fov.angle_right);
+	const double tu = tan((double)fov.angle_up);
+	const double td = tan((double)fov.angle_down);
+	const vr::EVREye eye = (view == 0) ? vr::Eye_Left : vr::Eye_Right;
+
+	// Angles of the panel's point (u, v), as the compositor reads the UV (render_calc_uv_to_tangent_lengths_rect).
+	double far_left = 0, far_right = 0, far_up = 0, far_down = 0;
+	double mid_left = 0, mid_right = 0, mid_up = 0, mid_down = 0;
+	const int n = 128;
+	for (int side = 0; side < 4; side++) {
+		for (int i = 0; i <= n; i++) {
+			float t = (float)i / n;
+			float u = side == 0 ? 0.0f : side == 1 ? 1.0f : t;
+			float v = side == 2 ? 0.0f : side == 3 ? 1.0f : t;
+			vr::DistortionCoordinates_t c = display->ComputeDistortion(eye, u, v);
+			const float *uvs[3] = {c.rfRed, c.rfGreen, c.rfBlue};
+			for (const float *uv : uvs) {
+				double x = atan(tl + uv[0] * (tr - tl));
+				double y = atan(tu - uv[1] * (tu - td));
+				far_left = std::min(far_left, x);
+				far_right = std::max(far_right, x);
+				far_up = std::max(far_up, y);
+				far_down = std::min(far_down, y);
+				if (i == n / 2) {
+					if (side == 0) mid_left = std::min(mid_left, x);
+					if (side == 1) mid_right = std::max(mid_right, x);
+					if (side == 2) mid_up = std::max(mid_up, y);
+					if (side == 3) mid_down = std::min(mid_down, y);
+				}
+			}
+		}
+	}
+
+	const double deg = 180.0 / M_PI;
+	U_LOG_IFL_I(log_level,
+	            "View %u: field of view left %.1f° right %.1f° up %.1f° down %.1f°. The panel's edges past it "
+	            "(middle / farthest, negative is inside): left %+.1f° / %+.1f°, right %+.1f° / %+.1f°, "
+	            "up %+.1f° / %+.1f°, down %+.1f° / %+.1f°",
+	            view, -fov.angle_left * deg, fov.angle_right * deg, fov.angle_up * deg, -fov.angle_down * deg,
+	            (fov.angle_left - mid_left) * deg, (fov.angle_left - far_left) * deg,
+	            (mid_right - fov.angle_right) * deg, (far_right - fov.angle_right) * deg,
+	            (mid_up - fov.angle_up) * deg, (far_up - fov.angle_up) * deg, (fov.angle_down - mid_down) * deg,
+	            (fov.angle_down - far_down) * deg);
+}
+
+/*
+ * A wider field of view than the driver's, by margin_deg on every side: the app renders a little more
+ * than the panel shows. Where the compositor's timewarp turns the image for a head that moved since
+ * the app rendered (more so when frames are reused at a low frame rate), and where the panel reaches
+ * past the driver's field of view, the edge then shows the app's image and not black.
+ *
+ * The UV of ComputeDistortion is in the driver's view, it is moved into the wider one (uv_scale and
+ * uv_offset, applied in HmdDevice::compute_distortion). The view's pixel size grows with the view in
+ * tangent space, so the recommended render size keeps the same pixels per degree at the centre.
+ */
+static void
+widen_fov(u_logging_level log_level, HmdDevice::Parts &parts, uint32_t view, float margin_deg)
+{
+	if (!(margin_deg > 0.0f)) {
+		return;
+	}
+
+	xrt_fov &fov = parts.base.distortion.fov[view];
+	const double m = (double)margin_deg * M_PI / 180.0;
+	const double limit = 85.0 * M_PI / 180.0;
+
+	const double tl = tan((double)fov.angle_left);
+	const double tr = tan((double)fov.angle_right);
+	const double tu = tan((double)fov.angle_up);
+	const double td = tan((double)fov.angle_down);
+
+	const double new_left = std::max((double)fov.angle_left - m, -limit);
+	const double new_right = std::min((double)fov.angle_right + m, limit);
+	const double new_up = std::min((double)fov.angle_up + m, limit);
+	const double new_down = std::max((double)fov.angle_down - m, -limit);
+
+	const double tl2 = tan(new_left);
+	const double tr2 = tan(new_right);
+	const double tu2 = tan(new_up);
+	const double td2 = tan(new_down);
+
+	// x = tl + u (tr - tl) = tl2 + u' (tr2 - tl2), y = tu - v (tu - td) = tu2 - v' (tu2 - td2).
+	xrt_vec2 scale = {(float)((tr - tl) / (tr2 - tl2)), (float)((tu - td) / (tu2 - td2))};
+	xrt_vec2 offset = {(float)((tl - tl2) / (tr2 - tl2)), (float)((tu2 - tu) / (tu2 - td2))};
+
+	parts.uv_scale[view] = scale;
+	parts.uv_offset[view] = offset;
+
+	fov.angle_left = (float)new_left;
+	fov.angle_right = (float)new_right;
+	fov.angle_up = (float)new_up;
+	fov.angle_down = (float)new_down;
+
+	xrt_view &v = parts.base.views[view];
+	uint32_t w = v.display.w_pixels;
+	uint32_t h = v.display.h_pixels;
+	v.display.w_pixels = (uint32_t)lround(w / scale.x);
+	v.display.h_pixels = (uint32_t)lround(h / scale.y);
+
+	U_LOG_IFL_I(log_level,
+	            "View %u: field of view widened by %.1f° a side (LH_FOV_MARGIN_DEG), render size per 100%% "
+	            "%ux%u -> %ux%u (%.0f%% of the pixels)",
+	            view, (double)margin_deg, w, h, v.display.w_pixels, v.display.h_pixels,
+	            100.0 * v.display.w_pixels * v.display.h_pixels / ((double)w * h));
+}
+
 /***** IVRServerDriverHost methods *****/
 
 bool
@@ -351,6 +469,14 @@ Context::setup_hmd(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 		fov.angle_right = atanf(tan_right);
 		fov.angle_up = atanf(tan_bottom);
 		fov.angle_down = atanf(tan_top);
+
+		log_panel_coverage(log_level, display, (uint32_t)idx, fov);
+
+		// Those have a field of view and distortion of their own, not the driver's (the model number
+		// that tells is written during Activate).
+		if (hmd->variant != VIVE_VARIANT_PRO2 && hmd->variant != VIVE_VARIANT_PIMAX_P2) {
+			widen_fov(log_level, *hmd_parts, (uint32_t)idx, debug_get_float_option_lh_fov_margin_deg());
+		}
 	}
 
 	u_var_add_root(hmd, "SteamVR HMD Device", true);
