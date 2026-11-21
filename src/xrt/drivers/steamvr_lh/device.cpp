@@ -381,7 +381,18 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 		// No driver object while the lighthouse driver is being reloaded, or for a device that
 		// did not come back after a reload.
 		if (dev->driver != nullptr) {
-			if (debug_get_bool_option_lh_standby_on_exit()) {
+			bool standby = debug_get_bool_option_lh_standby_on_exit();
+			{
+				// A turn off asked for right before the shutdown that the frame thread has
+				// not got to (ControllerDevice::power_off), so it is not lost.
+				std::lock_guard lk(ctx->devices_mut);
+				for (ControllerDevice *controller : ctx->controller) {
+					if (controller == dev && controller->power_off_requested.exchange(false)) {
+						standby = true;
+					}
+				}
+			}
+			if (standby) {
 				dev->driver->EnterStandby();
 			}
 			dev->driver->Deactivate();

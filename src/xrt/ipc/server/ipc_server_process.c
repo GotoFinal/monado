@@ -77,6 +77,11 @@ DEBUG_GET_ONCE_LOG_OPTION(ipc_log, "IPC_LOG", U_LOGGING_INFO)
  * the service killed before it has released the devices and the display.
  */
 DEBUG_GET_ONCE_NUM_OPTION(shutdown_client_wait_ms, "IPC_SHUTDOWN_CLIENT_WAIT_MS", 1000)
+/*
+ * Turn the controllers and trackers off when the service exits, as SteamVR does
+ * by default ("Turn off controllers when SteamVR exits").
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(power_off_on_exit, "IPC_POWER_OFF_ON_EXIT", true)
 DEBUG_GET_ONCE_FLOAT_OPTION(app_view_scale_percent, "XRT_COMPOSITOR_APP_VIEW_SCALE_PERCENT", 100.0f)
 DEBUG_GET_ONCE_NUM_OPTION(app_frame_divisor, "U_PACING_APP_FRAME_DIVISOR", 1)
 DEBUG_GET_ONCE_FLOAT_OPTION(view_scale_dip_percent, "IPC_VIEW_SCALE_DIP_PERCENT", 6.25f)
@@ -520,6 +525,47 @@ error:
 	return xret;
 }
 
+/*!
+ * Turn off every device that can be (wireless controllers and trackers), see
+ * IPC_POWER_OFF_ON_EXIT. Done as soon as the service is told to stop, not in
+ * the teardown: the driver then still runs normally while the devices are told,
+ * and Envision's SIGKILL two seconds after SIGTERM can't come first.
+ */
+static void
+power_off_devices_on_exit(struct ipc_server *s)
+{
+	if (!debug_get_bool_option_power_off_on_exit() || s->xsysd == NULL) {
+		return;
+	}
+
+	struct xrt_system_devices *xsysd = s->xsysd;
+	// Drivers fill in a device slot before bumping the count, see ipc_server_objects.c.
+#if defined(__GNUC__) || defined(__clang__)
+	uint32_t count = __atomic_load_n(&xsysd->static_xdev_count, __ATOMIC_ACQUIRE);
+#else
+	uint32_t count = xsysd->static_xdev_count;
+#endif
+	if (count > XRT_SYSTEM_MAX_DEVICES) {
+		count = XRT_SYSTEM_MAX_DEVICES;
+	}
+
+	uint32_t asked = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		struct xrt_device *xdev = xsysd->static_xdevs[i];
+		if (xdev == NULL || !xdev->supported.power_off) {
+			continue;
+		}
+		if (xrt_device_power_off(xdev) == XRT_SUCCESS) {
+			asked++;
+		}
+	}
+
+	if (asked > 0) {
+		IPC_INFO(s, "Turning off %u controller(s) and tracker(s) on exit (IPC_POWER_OFF_ON_EXIT=0 to keep them on)",
+		         asked);
+	}
+}
+
 static void
 shutdown_clients(struct ipc_server *s)
 {
@@ -597,6 +643,7 @@ main_loop(struct ipc_server *s)
 		ipc_server_mainloop_poll(s, &s->ml);
 	}
 
+	power_off_devices_on_exit(s);
 	shutdown_clients(s);
 
 	return 0;
