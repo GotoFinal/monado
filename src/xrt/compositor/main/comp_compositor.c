@@ -235,6 +235,9 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	c->frame.waited.desired_present_time_ns = desired_present_time_ns;
 	c->frame.waited.present_slop_ns = present_slop_ns;
 	c->frame.waited.predicted_display_time_ns = predicted_display_time_ns;
+	c->frame.waited.predict_ns = os_monotonic_get_ns();
+	c->frame.waited.wake_up_time_ns = wake_up_time_ns;
+	c->frame.waited.woke_ns = 0;
 
 	*out_frame_id = frame_id;
 	*out_wake_time_ns = wake_up_time_ns;
@@ -259,6 +262,9 @@ compositor_mark_frame(struct xrt_compositor *xc,
 
 	switch (point) {
 	case XRT_COMPOSITOR_FRAME_POINT_WOKE:
+		if (c->frame.waited.id == frame_id) {
+			c->frame.waited.woke_ns = when_ns;
+		}
 		comp_target_mark_wake_up(c->target, frame_id, when_ns);
 		return XRT_SUCCESS;
 	default: assert(false);

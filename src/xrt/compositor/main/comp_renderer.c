@@ -52,6 +52,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <math.h>
+#include <inttypes.h>
 
 DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
 // Height of in-headset screenshots in pixels, 0 = the full height of the rendered view.
@@ -195,6 +196,51 @@ struct comp_renderer
 		//! Log the next completed wait for present.
 		bool log_first_present_wait;
 	} recreate_timing;
+
+	/*!
+	 * Where the time went in a frame, logged when its present came back
+	 * late or when refreshes went by without a new image, and a summary
+	 * of both once a minute. All times are os_monotonic_get_ns, 0 if the
+	 * frame did not get there.
+	 */
+	struct
+	{
+		int64_t frame_id;
+		int64_t predict_ns;
+		int64_t wake_up_time_ns;
+		int64_t woke_ns;
+		int64_t begin_ns;
+		int64_t fence_wait_begin_ns;
+		int64_t fence_wait_end_ns;
+		int64_t submit_begin_ns;
+		int64_t submit_end_ns;
+		int64_t present_begin_ns;
+		int64_t present_end_ns;
+		int64_t idle_end_ns;
+		int64_t gpu_start_ns;
+		int64_t gpu_end_ns;
+
+		//! When the last present wait came back, 0 if there was none.
+		int64_t last_present_back_ns;
+
+		//! Start of the summary window, 0 before the first frame.
+		int64_t window_start_ns;
+
+		//! Frames drawn in the window.
+		uint32_t frames;
+
+		//! Presents that came back late in the window.
+		uint32_t late;
+
+		//! Times refreshes went by without a new image in the window.
+		uint32_t gaps;
+
+		//! Refreshes that showed an old image in the window.
+		uint32_t gap_refreshes;
+
+		//! Detailed lines logged in the window.
+		uint32_t detailed;
+	} frame_log;
 };
 
 
@@ -203,6 +249,156 @@ struct comp_renderer
  * Functions.
  *
  */
+
+/*
+ *
+ * Frame timing log.
+ *
+ */
+
+//! Detailed frame timing lines per window, the rest is only counted.
+#define FRAME_LOG_MAX_DETAILED 10
+
+//! Length of the frame timing summary window.
+#define FRAME_LOG_WINDOW_NS (60 * (int64_t)U_TIME_1S_IN_NS)
+
+static bool
+frame_log_may_detail(struct comp_renderer *r)
+{
+	if (r->frame_log.detailed >= FRAME_LOG_MAX_DETAILED) {
+		return false;
+	}
+	r->frame_log.detailed++;
+	return true;
+}
+
+/*!
+ * Appends " name +1.23" with the time relative to @p ref_ns, nothing for a
+ * time that was not reached.
+ */
+static void
+frame_log_append(char *buf, size_t size, size_t *pos, const char *name, int64_t when_ns, int64_t ref_ns)
+{
+	if (when_ns == 0 || *pos >= size) {
+		return;
+	}
+	int n = snprintf(buf + *pos, size - *pos, ", %s %+.2f", name, time_ns_to_ms_f(when_ns - ref_ns));
+	if (n > 0) {
+		*pos += (size_t)n;
+	}
+}
+
+static void
+frame_log_append_range(
+    char *buf, size_t size, size_t *pos, const char *name, int64_t begin_ns, int64_t end_ns, int64_t ref_ns)
+{
+	if (begin_ns == 0 || end_ns == 0 || *pos >= size) {
+		return;
+	}
+	int n = snprintf(buf + *pos, size - *pos, ", %s %+.2f..%+.2f", name, time_ns_to_ms_f(begin_ns - ref_ns),
+	                 time_ns_to_ms_f(end_ns - ref_ns));
+	if (n > 0) {
+		*pos += (size_t)n;
+	}
+}
+
+static void
+frame_log_summary(struct comp_renderer *r, int64_t now_ns)
+{
+	if (r->frame_log.window_start_ns == 0) {
+		r->frame_log.window_start_ns = now_ns;
+		return;
+	}
+
+	int64_t window_ns = now_ns - r->frame_log.window_start_ns;
+	if (window_ns < FRAME_LOG_WINDOW_NS) {
+		return;
+	}
+
+	if (r->frame_log.late > 0 || r->frame_log.gaps > 0) {
+		uint32_t events = r->frame_log.late + r->frame_log.gaps;
+		uint32_t not_detailed = events > r->frame_log.detailed ? events - r->frame_log.detailed : 0;
+		COMP_INFO(r->c,
+		          "Frame timing, last %.0f s: %u frames, %u present(s) came back late, %u time(s) no new "
+		          "image for %u refresh(es) in total (%u of these events without details)",
+		          time_ns_to_s(window_ns), r->frame_log.frames, r->frame_log.late, r->frame_log.gaps,
+		          r->frame_log.gap_refreshes, not_detailed);
+	}
+
+	r->frame_log.window_start_ns = now_ns;
+	r->frame_log.frames = 0;
+	r->frame_log.late = 0;
+	r->frame_log.gaps = 0;
+	r->frame_log.gap_refreshes = 0;
+	r->frame_log.detailed = 0;
+}
+
+/*!
+ * Called when a frame starts to be drawn: takes its times from the frame and
+ * checks whether refreshes went by since the last present without a new
+ * image, which the late present warning does not see, the pacer just aimed
+ * for a later refresh.
+ */
+static void
+frame_log_begin(struct comp_renderer *r, const struct comp_frame *f, int64_t now_ns)
+{
+	int64_t back_ns = r->frame_log.last_present_back_ns;
+
+	r->frame_log.frame_id = f->id;
+	r->frame_log.predict_ns = f->predict_ns;
+	r->frame_log.wake_up_time_ns = f->wake_up_time_ns;
+	r->frame_log.woke_ns = f->woke_ns;
+	r->frame_log.begin_ns = now_ns;
+	r->frame_log.fence_wait_begin_ns = 0;
+	r->frame_log.fence_wait_end_ns = 0;
+	r->frame_log.submit_begin_ns = 0;
+	r->frame_log.submit_end_ns = 0;
+	r->frame_log.present_begin_ns = 0;
+	r->frame_log.present_end_ns = 0;
+	r->frame_log.idle_end_ns = 0;
+	r->frame_log.gpu_start_ns = 0;
+	r->frame_log.gpu_end_ns = 0;
+	r->frame_log.last_present_back_ns = 0;
+
+	frame_log_summary(r, now_ns);
+	r->frame_log.frames++;
+
+	if (back_ns == 0) {
+		return;
+	}
+
+	// The present after the last one should be one refresh later.
+	int64_t period_ns = r->c->frame_interval_ns;
+	int64_t desired_ns = (int64_t)f->desired_present_time_ns;
+	int64_t gap_ns = desired_ns - back_ns;
+	if (period_ns <= 0 || gap_ns < period_ns * 3 / 2 || gap_ns > U_TIME_1S_IN_NS) {
+		return;
+	}
+
+	int64_t refreshes = (gap_ns + period_ns / 2) / period_ns - 1;
+	r->frame_log.gaps++;
+	r->frame_log.gap_refreshes += (uint32_t)refreshes;
+
+	if (!frame_log_may_detail(r)) {
+		return;
+	}
+
+	// The pacer wants this much time before a present, planning later than this after a refresh misses the next.
+	int64_t comp_time_ns = desired_ns - f->wake_up_time_ns;
+
+	char buf[256];
+	size_t pos = 0;
+	buf[0] = '\0';
+	frame_log_append(buf, sizeof(buf), &pos, "woke", f->woke_ns, back_ns);
+	frame_log_append(buf, sizeof(buf), &pos, "wake planned", f->wake_up_time_ns, back_ns);
+
+	LOG_FRAME_LAG(
+	    "No new image for %" PRId64 " refresh(es): frame %" PRId64
+	    " was planned %+.2f ms after the previous present came back, a plan later than %+.2f ms aims a "
+	    "refresh further (ms from that present%s)",
+	    refreshes, f->id, time_ns_to_ms_f(f->predict_ns - back_ns), time_ns_to_ms_f(period_ns - comp_time_ns),
+	    buf);
+}
 
 static void
 renderer_wait_queue_idle(struct comp_renderer *r)
@@ -775,7 +971,9 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	 */
 
 	// Wait for the last fence, if any.
+	r->frame_log.fence_wait_begin_ns = os_monotonic_get_ns();
 	renderer_wait_for_last_fence(r);
+	r->frame_log.fence_wait_end_ns = os_monotonic_get_ns();
 	assert(r->fenced_buffer < 0);
 
 	assert(r->acquired_buffer >= 0);
@@ -809,7 +1007,8 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	    NULL);                      //
 
 	// Everything prepared, now we are submitting.
-	comp_target_mark_submit_begin(ct, frame_id, os_monotonic_get_ns());
+	r->frame_log.submit_begin_ns = os_monotonic_get_ns();
+	comp_target_mark_submit_begin(ct, frame_id, r->frame_log.submit_begin_ns);
 
 	/*
 	 * The renderer command buffer pool is only accessed from one thread,
@@ -820,7 +1019,8 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &builder.submit_info, r->fences[r->acquired_buffer]);
 
 	// We have now completed the submit, even if we failed.
-	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());
+	r->frame_log.submit_end_ns = os_monotonic_get_ns();
+	comp_target_mark_submit_end(ct, frame_id, r->frame_log.submit_end_ns);
 
 	// Check after marking as submit complete.
 	VK_CHK_AND_RET(ret, "vk_cmd_submit_locked");
@@ -993,11 +1193,43 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 	 * Make sure we at least waited 1ms before warning. Then check
 	 * if we are more then 1ms behind when we wanted to present.
 	 */
+	r->frame_log.last_present_back_ns = (int64_t)after_ns;
+
 	if (before_ns + U_TIME_1MS_IN_NS < after_ns && //
 	    desired_present_time_ns + U_TIME_1MS_IN_NS < after_ns) {
 		uint64_t diff_ns = after_ns - desired_present_time_ns;
 		double diff_ms_f = time_ns_to_ms_f(diff_ns);
-		LOG_FRAME_LAG("Compositor probably missed frame by %.2fms", diff_ms_f);
+
+		r->frame_log.late++;
+		if (!frame_log_may_detail(r)) {
+			LOG_FRAME_LAG("Compositor probably missed frame by %.2fms", diff_ms_f);
+			return;
+		}
+
+		// Where the time went, in ms from the planned present.
+		int64_t ref_ns = (int64_t)desired_present_time_ns;
+		char buf[512];
+		size_t pos = 0;
+		buf[0] = '\0';
+		frame_log_append(buf, sizeof(buf), &pos, "planned", r->frame_log.predict_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "wake planned", r->frame_log.wake_up_time_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "woke", r->frame_log.woke_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "began", r->frame_log.begin_ns, ref_ns);
+		frame_log_append_range(buf, sizeof(buf), &pos, "last fence", r->frame_log.fence_wait_begin_ns,
+		                       r->frame_log.fence_wait_end_ns, ref_ns);
+		frame_log_append_range(buf, sizeof(buf), &pos, "submit", r->frame_log.submit_begin_ns,
+		                       r->frame_log.submit_end_ns, ref_ns);
+		frame_log_append_range(buf, sizeof(buf), &pos, "GPU", r->frame_log.gpu_start_ns,
+		                       r->frame_log.gpu_end_ns, ref_ns);
+		frame_log_append_range(buf, sizeof(buf), &pos, "present call", r->frame_log.present_begin_ns,
+		                       r->frame_log.present_end_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "queue idle", r->frame_log.idle_end_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "present wait from", (int64_t)before_ns, ref_ns);
+		frame_log_append(buf, sizeof(buf), &pos, "back", (int64_t)after_ns, ref_ns);
+
+		LOG_FRAME_LAG("Compositor probably missed frame by %.2fms, frame %" PRId64
+		              " (ms from the planned present%s)",
+		              diff_ms_f, r->frame_log.frame_id, buf);
 	}
 }
 
@@ -1187,7 +1419,9 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_frame_move_and_clear_locked(&c->frame.rendering, &c->frame.waited);
 
 	// Tell the target we are starting to render, for frame timing.
-	comp_target_mark_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+	int64_t begin_ns = os_monotonic_get_ns();
+	comp_target_mark_begin(ct, c->frame.rendering.id, begin_ns);
+	frame_log_begin(r, &c->frame.rendering, begin_ns);
 
 	// Are we ready to render? No - skip rendering.
 	if (!comp_target_check_ready(r->c->target)) {
@@ -1331,8 +1565,10 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 #endif
 
+	r->frame_log.present_begin_ns = os_monotonic_get_ns();
 	bool present_success = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
 	                                                        c->frame.rendering.present_slop_ns);
+	r->frame_log.present_end_ns = os_monotonic_get_ns();
 
 	// Save for timestamps below.
 	uint64_t frame_id = c->frame.rendering.id;
@@ -1420,6 +1656,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	 * This is done after a swap so isn't time critical.
 	 */
 	renderer_wait_queue_idle(r);
+	r->frame_log.idle_end_ns = os_monotonic_get_ns();
 
 	/*
 	 * Free any resources and finalize the scratch images,
@@ -1435,6 +1672,8 @@ comp_renderer_draw(struct comp_renderer *r)
 
 		uint64_t gpu_start_ns, gpu_end_ns;
 		if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
+			r->frame_log.gpu_start_ns = (int64_t)gpu_start_ns;
+			r->frame_log.gpu_end_ns = (int64_t)gpu_end_ns;
 			uint64_t now_ns = os_monotonic_get_ns();
 			comp_target_info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, now_ns);
 		}

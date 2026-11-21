@@ -251,6 +251,76 @@ find_active_blend_mode(struct multi_compositor **overlay_sorted_clients, size_t 
 	return XRT_BLEND_MODE_OPAQUE;
 }
 
+//! Length of the app frame summary window.
+#define FRAME_LOG_WINDOW_NS (60 * (int64_t)U_TIME_1S_IN_NS)
+
+/*!
+ * Counts whether an app (not an overlay, those only draw when something
+ * changes) had a new frame for this refresh. A refresh without one shows its
+ * older frame again, moved only by the compositor's reprojection.
+ */
+static void
+frame_log_count_locked(struct multi_compositor *mc, int64_t display_time_ns)
+{
+	if (!mc->state.is_base_session) {
+		return;
+	}
+
+	int64_t frame_id = mc->delivered.data.frame_id;
+	if (frame_id == mc->frame_log.last_frame_id) {
+		mc->frame_log.reused++;
+		mc->frame_log.reuse_run++;
+		if (mc->frame_log.reuse_run > mc->frame_log.longest_reuse_run) {
+			mc->frame_log.longest_reuse_run = mc->frame_log.reuse_run;
+		}
+		return;
+	}
+
+	mc->frame_log.last_frame_id = frame_id;
+	mc->frame_log.new_frames++;
+	mc->frame_log.reuse_run = 0;
+
+	// Rendered for an earlier refresh than the one it is shown at.
+	if (mc->delivered.data.display_time_ns + U_TIME_HALF_MS_IN_NS < display_time_ns) {
+		mc->frame_log.late++;
+	}
+}
+
+static void
+frame_log_summary_locked(struct multi_system_compositor *msc, int64_t now_ns)
+{
+	if (msc->frame_log_window_start_ns == 0) {
+		msc->frame_log_window_start_ns = now_ns;
+		return;
+	}
+
+	int64_t window_ns = now_ns - msc->frame_log_window_start_ns;
+	if (window_ns < FRAME_LOG_WINDOW_NS) {
+		return;
+	}
+	msc->frame_log_window_start_ns = now_ns;
+
+	for (size_t k = 0; k < ARRAY_SIZE(msc->clients); k++) {
+		struct multi_compositor *mc = msc->clients[k];
+		if (mc == NULL) {
+			continue;
+		}
+
+		if (mc->frame_log.reused > 0 || mc->frame_log.late > 0) {
+			U_LOG_I(
+			    "App frames, last %.0f s, client slot %zu: %u new frame(s), %u of them rendered for an "
+			    "earlier refresh, %u refresh(es) showed an older frame again (longest run %u)",
+			    time_ns_to_s(window_ns), k, mc->frame_log.new_frames, mc->frame_log.late,
+			    mc->frame_log.reused, mc->frame_log.longest_reuse_run);
+		}
+
+		mc->frame_log.new_frames = 0;
+		mc->frame_log.late = 0;
+		mc->frame_log.reused = 0;
+		mc->frame_log.longest_reuse_run = mc->frame_log.reuse_run;
+	}
+}
+
 static void
 transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time_ns, int64_t system_frame_id)
 {
@@ -298,9 +368,12 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
 
 		// The list_and_timing_lock is held when callign this function.
 		multi_compositor_latch_frame_locked(mc, now_ns, system_frame_id);
+		frame_log_count_locked(mc, display_time_ns);
 
 		array[count++] = msc->clients[k];
 	}
+
+	frame_log_summary_locked(msc, now_ns);
 
 	// Sort the stack array
 	qsort(array, count, sizeof(struct multi_compositor *), overlay_sort_func);

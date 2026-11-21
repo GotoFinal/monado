@@ -190,6 +190,29 @@ struct multi_compositor
 	 */
 	struct multi_layer_slot delivered;
 
+	/*!
+	 * Frames the main loop found from this client, for the frame timing
+	 * summary. Only touched by the main render loop thread.
+	 */
+	struct
+	{
+		//! Frame id of the last latched frame, -1 before the first.
+		int64_t last_frame_id;
+
+		//! New frames latched in the window.
+		uint32_t new_frames;
+
+		//! New frames that were rendered for an earlier refresh.
+		uint32_t late;
+
+		//! Refreshes that showed an older frame again.
+		uint32_t reused;
+
+		//! Current and longest run of reused frames in the window.
+		uint32_t reuse_run;
+		uint32_t longest_reuse_run;
+	} frame_log;
+
 	struct u_pacing_app *upa;
 
 	float current_refresh_rate_hz;
@@ -377,6 +400,9 @@ struct multi_system_compositor
 		int64_t predicted_display_period_ns;
 		int64_t diff_ns;
 	} last_timings;
+
+	//! Start of the app frame summary window, 0 before the first frame.
+	int64_t frame_log_window_start_ns;
 
 	//! List of active clients.
 	struct multi_compositor *clients[MULTI_MAX_CLIENTS];

@@ -994,6 +994,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
 
 	// Initialize state - base session is anything that's not an overlay
 	mc->state.is_base_session = !xsi->is_overlay;
+	mc->frame_log.last_frame_id = -1;
 
 	mc->base.base.get_swapchain_create_properties = multi_compositor_get_swapchain_create_properties;
 	mc->base.base.create_swapchain = multi_compositor_create_swapchain;

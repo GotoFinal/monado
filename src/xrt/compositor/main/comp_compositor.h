@@ -71,6 +71,15 @@ struct comp_frame
 	uint64_t predicted_display_time_ns;
 	uint64_t desired_present_time_ns;
 	uint64_t present_slop_ns;
+
+	//! When the frame was predicted, for the frame timing log.
+	int64_t predict_ns;
+
+	//! When the pacer wanted the compositor to wake up for this frame.
+	int64_t wake_up_time_ns;
+
+	//! When the compositor woke up for this frame, 0 if not marked.
+	int64_t woke_ns;
 };
 
 /*!
