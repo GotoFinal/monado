@@ -167,6 +167,30 @@ private:
 		std::chrono::steady_clock::time_point next_check{};
 	} hmd_recovery;
 
+	/*!
+	 * Bring the controllers and trackers back after their receiver dongles dropped off USB (a hub that
+	 * resets takes them all at once), and pick up a dongle plugged in while running: the driver only
+	 * opens the dongles in Init, so reload it once a dongle it does not have open is on the bus.
+	 * Frame thread only.
+	 */
+	void
+	recover_returned_dongles();
+
+	//! State of @ref recover_returned_dongles.
+	struct
+	{
+		//! Serials of the dongles the driver has open: on USB when it was (re)loaded, and still there.
+		std::vector<std::string> opened;
+		bool initialized{false};
+		//! Dongles on USB that the driver does not have open, seen at the last check.
+		std::vector<std::string> arrived;
+		std::chrono::steady_clock::time_point next_check{};
+	} dongle_recovery;
+
+	//! The driver is about to open the dongles that are on USB now, see @ref recover_returned_dongles.
+	void
+	note_dongles_opened();
+
 public:
 	//! Call with `devices_mut` held.
 	void

@@ -106,6 +106,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(lh_hmd_recovery, "LH_HMD_RECOVERY", true)
 // Also reload when the HMD is connected and sees base stations but stays in "calibrating" this long
 // (0 = never). The driver sometimes never finishes its bootstrap, after a reload or at startup.
 DEBUG_GET_ONCE_NUM_OPTION(lh_hmd_stuck_reload_s, "LH_HMD_STUCK_RELOAD_S", 10)
+// Reload the lighthouse driver when a receiver dongle comes back on USB or a new one is plugged in, see
+// Context::recover_returned_dongles.
+DEBUG_GET_ONCE_BOOL_OPTION(lh_dongle_recovery, "LH_DONGLE_RECOVERY", true)
 
 //! The lighthouse driver library, kept so it can be unloaded and loaded again.
 static void *g_lh_lib = nullptr;
@@ -190,6 +193,7 @@ Context::create(const std::string &steam_install,
 	    std::make_shared<Context>(steam_install, steamvr_install, debug_get_log_option_lh_log());
 	c->providers = std::move(providers);
 	u_tracking_origin_init(c.get(), XRT_TRACKING_TYPE_LIGHTHOUSE, "SteamVR Lighthouse Tracking");
+	c->note_dongles_opened();
 	for (vr::IServerTrackedDeviceProvider *const &driver : c->providers) {
 		vr::EVRInitError err = driver->Init(c.get());
 		if (err != vr::VRInitError_None) {
@@ -214,6 +218,9 @@ Context::create(const std::string &steam_install,
 			}
 			if (debug_get_bool_option_lh_hmd_recovery()) {
 				ctx->recover_lost_hmd();
+			}
+			if (debug_get_bool_option_lh_dongle_recovery()) {
+				ctx->recover_returned_dongles();
 			}
 			for (vr::IServerTrackedDeviceProvider *const &provider : ctx->providers)
 				provider->RunFrame();
@@ -707,7 +714,142 @@ usb_serial_present(const char *serial)
 	}
 	return false;
 }
+
+//! First line of a sysfs attribute file, empty if it can't be read.
+std::string
+read_sysfs_line(const std::filesystem::path &path)
+{
+	FILE *f = fopen(path.c_str(), "r");
+	if (f == nullptr) {
+		return {};
+	}
+	char buf[128] = {0};
+	const bool got = fgets(buf, sizeof(buf), f) != nullptr;
+	fclose(f);
+	if (!got) {
+		return {};
+	}
+	buf[strcspn(buf, "\r\n")] = 0;
+	return buf;
+}
+
+/*!
+ * Serials of the lighthouse receiver dongles on USB (28de:2102: the Watchman dongles of trackers and the
+ * radios of hand controllers), sorted.
+ */
+std::vector<std::string>
+usb_receiver_serials()
+{
+	std::vector<std::string> serials;
+	std::error_code ec;
+	for (const auto &entry : std::filesystem::directory_iterator("/sys/bus/usb/devices", ec)) {
+		if (read_sysfs_line(entry.path() / "idVendor") != "28de" ||
+		    read_sysfs_line(entry.path() / "idProduct") != "2102") {
+			continue;
+		}
+		std::string serial = read_sysfs_line(entry.path() / "serial");
+		if (!serial.empty()) {
+			serials.push_back(std::move(serial));
+		}
+	}
+	std::sort(serials.begin(), serials.end());
+	serials.erase(std::unique(serials.begin(), serials.end()), serials.end());
+	return serials;
+}
+
+std::string
+join_serials(const std::vector<std::string> &serials)
+{
+	std::string out;
+	for (const std::string &s : serials) {
+		if (!out.empty()) {
+			out += ", ";
+		}
+		out += s;
+	}
+	return out;
+}
 } // namespace
+
+void
+Context::note_dongles_opened()
+{
+	auto &d = this->dongle_recovery;
+	d.opened = usb_receiver_serials();
+	d.initialized = true;
+	d.arrived.clear();
+}
+
+void
+Context::recover_returned_dongles()
+{
+	using namespace std::chrono_literals;
+	auto &d = this->dongle_recovery;
+	const auto now = std::chrono::steady_clock::now();
+	if (now < d.next_check) {
+		return;
+	}
+	d.next_check = now + 1s;
+
+	{
+		std::lock_guard lk(this->devices_mut);
+		if (this->in_setup || this->hotplug_closed) {
+			return;
+		}
+	}
+	// The HMD's own recovery reloads the driver once it is back, which opens the dongles as well.
+	if (this->hmd_recovery.lost) {
+		return;
+	}
+
+	const std::vector<std::string> present = usb_receiver_serials();
+	if (!d.initialized) {
+		d.opened = present;
+		d.initialized = true;
+		return;
+	}
+
+	// A dongle that dropped off USB is gone for the driver, even once it is back.
+	std::vector<std::string> gone;
+	std::set_difference(d.opened.begin(), d.opened.end(), present.begin(), present.end(),
+	                    std::back_inserter(gone));
+	if (!gone.empty()) {
+		CTX_WARN("Receiver dongle(s) %s dropped off USB, reloading the lighthouse driver once back",
+		         join_serials(gone).c_str());
+		std::vector<std::string> still;
+		std::set_intersection(d.opened.begin(), d.opened.end(), present.begin(), present.end(),
+		                      std::back_inserter(still));
+		d.opened = std::move(still);
+	}
+
+	std::vector<std::string> arrived;
+	std::set_difference(present.begin(), present.end(), d.opened.begin(), d.opened.end(),
+	                    std::back_inserter(arrived));
+	if (arrived.empty()) {
+		d.arrived.clear();
+		return;
+	}
+	/*
+	 * Reload only once the same dongles have been there for two checks in a row: a hub that resets
+	 * brings its dongles back one by one over a few seconds, and they should all be up for one reload.
+	 */
+	if (arrived != d.arrived) {
+		d.arrived = std::move(arrived);
+		return;
+	}
+
+	CTX_INFO("Receiver dongle(s) %s on USB but not open, reloading the lighthouse driver",
+	         join_serials(arrived).c_str());
+	const bool ok = reload_lighthouse_driver();
+	CTX_INFO("Lighthouse driver reload %s", ok ? "done" : "failed");
+	if (!ok) {
+		// Don't reload over and over: take the dongles as open, a later change tries again.
+		d.opened = present;
+		d.arrived.clear();
+	}
+	// Give the new instance time to open the dongles and add the devices before looking again.
+	d.next_check = std::chrono::steady_clock::now() + 5s;
+}
 
 bool
 Context::reload_lighthouse_driver()
@@ -768,6 +910,7 @@ Context::reload_lighthouse_driver()
 	providers[0] = provider;
 
 	// The driver adds the devices it finds from within Init and from RunFrame, see TrackedDeviceAdded.
+	note_dongles_opened();
 	vr::EVRInitError err = provider->Init(this);
 	if (err != vr::VRInitError_None) {
 		CTX_ERR("Initialising the reloaded lighthouse driver failed: error %u", err);
