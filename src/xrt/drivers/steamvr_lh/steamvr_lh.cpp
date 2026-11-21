@@ -37,6 +37,7 @@
 
 #include <cstring>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <memory>
 #include <cmath>
 #include <unordered_map>
@@ -91,8 +92,11 @@ namespace {
 #endif
 
 DEBUG_GET_ONCE_LOG_OPTION(lh_log, "LIGHTHOUSE_LOG", U_LOGGING_INFO)
-// Copy the proprietary driver's own log lines, the interfaces it asks for and its vendor events into the
-// service log file. Off by default: it is a lot of synchronous writes on the driver's threads.
+// Keep the proprietary driver's own log lines in the service log file, see Context::Log.
+DEBUG_GET_ONCE_BOOL_OPTION(lh_driver_log, "LH_DRIVER_LOG", true)
+// Also copy the interfaces the driver asks for, its vendor events and property reads into the service log
+// file, and keep every driver log line however many there are. Off by default: it is a lot of synchronous
+// writes on the driver's threads.
 DEBUG_GET_ONCE_BOOL_OPTION(lh_log_copy, "LH_LOG_COPY", false)
 DEBUG_GET_ONCE_BOOL_OPTION(lh_debug_cmd, "LH_DEBUG_CMD", false)
 // Trigger + system button on a hand controller takes a screenshot, see Context::handle_system_button_locked.
@@ -221,10 +225,147 @@ Context::create(const std::string &steam_install,
 	return c;
 }
 
+namespace {
+/*!
+ * Writes the proprietary driver's log lines to the service log file from a thread of its own. The
+ * driver logs from the threads that do its tracking, and a write to the file can block (the kernel
+ * throttling writes under memory pressure, a slow disk): those threads only append to a queue here.
+ * Lines still queued are lost if the service crashes.
+ */
+class DriverLogWriter
+{
+public:
+	~DriverLogWriter()
+	{
+		stop();
+	}
+
+	void
+	start()
+	{
+		{
+			std::lock_guard lk(mutex);
+			if (running) {
+				return;
+			}
+			running = true;
+		}
+		thread = std::thread([this] { run(); });
+	}
+
+	//! Writes what is queued, then stops the thread. Lines pushed after this are dropped.
+	void
+	stop()
+	{
+		{
+			std::lock_guard lk(mutex);
+			if (!running) {
+				return;
+			}
+			running = false;
+		}
+		cv.notify_all();
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+
+	/*!
+	 * Never blocks on the file. Lines over the limits are dropped and counted: at most
+	 * LINES_PER_WINDOW per WINDOW_NS unless @p unlimited, so a driver that starts repeating itself
+	 * cannot fill the disk, and at most MAX_QUEUED waiting for a file that is slow.
+	 */
+	void
+	push(std::string &&line, bool unlimited)
+	{
+		const int64_t now_ns = os_monotonic_get_ns();
+		{
+			std::lock_guard lk(mutex);
+			if (!running) {
+				return;
+			}
+			if (now_ns - window_start_ns > WINDOW_NS) {
+				window_start_ns = now_ns;
+				window_lines = 0;
+			}
+			if ((!unlimited && window_lines >= LINES_PER_WINDOW) || queue.size() >= MAX_QUEUED) {
+				dropped++;
+				return;
+			}
+			window_lines++;
+			queue.push_back({std::move(line), now_ns});
+		}
+		cv.notify_one();
+	}
+
+private:
+	struct Line
+	{
+		std::string text;
+		int64_t when_ns;
+	};
+
+	void
+	run()
+	{
+		pthread_setname_np(pthread_self(), "LH driver log");
+
+		std::unique_lock lk(mutex);
+		while (true) {
+			cv.wait(lk, [this] { return !queue.empty() || !running; });
+
+			std::deque<Line> batch;
+			batch.swap(queue);
+			const uint32_t lost = dropped;
+			dropped = 0;
+			const bool last = !running;
+			lk.unlock();
+
+			for (Line &line : batch) {
+				// The file stamps a line when it is written: say so when that was not when it was logged.
+				const int64_t late_ms = (os_monotonic_get_ns() - line.when_ns) / U_TIME_1MS_IN_NS;
+				if (late_ms >= 50) {
+					line.text += " [logged " + std::to_string(late_ms) + " ms before this]";
+				}
+				u_log_copy_line(line.text.c_str());
+			}
+			if (lost > 0) {
+				const std::string note = "[steamvr_lh] dropped " + std::to_string(lost) +
+				                         " lighthouse driver log lines: too many at once, or the file was slow";
+				u_log_copy_line(note.c_str());
+			}
+			if (last) {
+				return;
+			}
+			lk.lock();
+		}
+	}
+
+	static constexpr size_t MAX_QUEUED = 4096;
+	static constexpr uint32_t LINES_PER_WINDOW = 2000;
+	static constexpr int64_t WINDOW_NS = 10 * (int64_t)U_TIME_1S_IN_NS;
+
+	std::mutex mutex;
+	std::condition_variable cv;
+	std::deque<Line> queue;
+	std::thread thread;
+	bool running = false;
+	int64_t window_start_ns = 0;
+	uint32_t window_lines = 0;
+	uint32_t dropped = 0;
+};
+
+DriverLogWriter g_driver_log;
+} // namespace
+
 Context::Context(const std::string &steam_install, const std::string &steamvr_install, u_logging_level level)
     : xrt_tracking_origin{}, settings(steam_install, steamvr_install, this), resources(level, steamvr_install),
       log_level(level), frame_thread_run(true), frame_thread()
-{}
+{
+	if (debug_get_bool_option_lh_driver_log() || debug_get_bool_option_lh_log_copy()) {
+		g_driver_log.start();
+	}
+}
 
 Context::~Context()
 {
@@ -234,6 +375,8 @@ Context::~Context()
 		this->frame_thread.join();
 	for (vr::IServerTrackedDeviceProvider *const &provider : providers)
 		provider->Cleanup();
+	// The driver's threads are gone, nothing logs any more.
+	g_driver_log.stop();
 }
 
 /***** IVRDriverContext methods *****/
@@ -1745,12 +1888,21 @@ void
 Context::Log(const char *pchLogMessage)
 {
 	CTX_TRACE("[lighthouse]: %s", pchLogMessage);
-	// Always kept in the service log file: this is the only place the proprietary driver says
-	// what it is doing (device loss, reconnects, errors).
-	if (debug_get_bool_option_lh_log_copy() && log_level > U_LOGGING_TRACE && pchLogMessage != nullptr) {
-		std::string line = std::string("[lighthouse] ") + pchLogMessage;
-		u_log_copy_line(line.c_str());
+
+	/*
+	 * Kept in the service log file: this is the only place the proprietary driver says what its
+	 * tracking is doing (which base station a device starts from, base stations it decided have
+	 * moved, tracking resets, device loss, reconnects, errors). Without it a tracking fault leaves
+	 * nothing behind to look at. At trace level the line above is in that file already.
+	 */
+	if (pchLogMessage == nullptr || log_level <= U_LOGGING_TRACE) {
+		return;
 	}
+	const bool everything = debug_get_bool_option_lh_log_copy();
+	if (!everything && !debug_get_bool_option_lh_driver_log()) {
+		return;
+	}
+	g_driver_log.push(std::string("[lighthouse] ") + pchLogMessage, everything);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
