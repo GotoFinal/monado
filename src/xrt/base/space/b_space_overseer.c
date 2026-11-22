@@ -19,6 +19,7 @@
 
 #include "math/m_space.h"
 
+#include "util/u_device.h"
 #include "util/u_misc.h"
 #include "util/u_hashmap.h"
 #include "util/u_logging.h"
@@ -421,6 +422,20 @@ hashmap_unreference_tracked_device_items(void *item, void *priv)
  * from a leaf space to a the root space, relations are pushed in the same
  * order.
  */
+/*!
+ * Where the device of a pose space is: the pose the calling thread holds it
+ * still at (a frozen controller, see u_device_held_poses_add), else what the
+ * device says. Everything above the device in the graph applies either way.
+ */
+static void
+get_pose_space_relation(struct u_space *space, int64_t at_timestamp_ns, struct xrt_space_relation *out_xsr)
+{
+	if (u_device_held_pose_get(space->pose.xdev, space->pose.xname, out_xsr)) {
+		return;
+	}
+	xrt_device_get_tracked_pose(space->pose.xdev, space->pose.xname, at_timestamp_ns, out_xsr);
+}
+
 static void
 push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
 {
@@ -434,7 +449,7 @@ push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *s
 		assert(space->pose.xname != 0);
 
 		struct xrt_space_relation xsr;
-		xrt_device_get_tracked_pose(space->pose.xdev, space->pose.xname, at_timestamp_ns, &xsr);
+		get_pose_space_relation(space, at_timestamp_ns, &xsr);
 		m_relation_chain_push_relation(xrc, &xsr);
 	} break;
 	case U_SPACE_TYPE_OFFSET: m_relation_chain_push_pose_if_not_identity(xrc, &space->offset.pose); break;
@@ -479,7 +494,7 @@ traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct u_
 		assert(space->pose.xname != 0);
 
 		struct xrt_space_relation xsr;
-		xrt_device_get_tracked_pose(space->pose.xdev, space->pose.xname, at_timestamp_ns, &xsr);
+		get_pose_space_relation(space, at_timestamp_ns, &xsr);
 		m_relation_chain_push_inverted_relation(xrc, &xsr);
 	} break;
 	case U_SPACE_TYPE_ZOMBIE: assert(false); break; // Handled above.

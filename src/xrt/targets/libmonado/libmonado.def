@@ -25,6 +25,9 @@ EXPORTS
     mnd_root_get_device_tracking_state
     mnd_root_get_device_pose
     mnd_root_power_off_device
+    mnd_root_set_device_pose_override
+    mnd_root_clear_device_pose_override
+    mnd_root_get_device_real_pose
     mnd_root_set_client_controller_freeze
     mnd_root_set_hold_pose_when_off
     mnd_root_get_hold_pose_when_off

@@ -648,6 +648,8 @@ u_device_populate_function_pointers(struct xrt_device *xdev,
 	xdev->get_brightness = u_device_ni_get_brightness;
 	xdev->set_brightness = u_device_ni_set_brightness;
 	xdev->power_off = u_device_ni_power_off;
+	xdev->set_pose_override = u_device_ni_set_pose_override;
+	xdev->get_real_pose = u_device_ni_get_real_pose;
 	xdev->get_compositor_info = u_device_ni_get_compositor_info;
 	xdev->begin_feature = u_device_ni_begin_feature;
 	xdev->end_feature = u_device_ni_end_feature;
@@ -689,4 +691,87 @@ void
 u_device_set_hold_pose_when_off(bool hold)
 {
 	xrt_atomic_s32_store(&hold_pose_when_off_state, hold ? 1 : 2);
+}
+
+
+/*
+ *
+ * Who a pose override is for (fork addition).
+ *
+ */
+
+#ifdef _MSC_VER
+#define U_DEVICE_THREAD_LOCAL __declspec(thread)
+#else
+#define U_DEVICE_THREAD_LOCAL __thread
+#endif
+
+static U_DEVICE_THREAD_LOCAL bool pose_override_scope = false;
+
+void
+u_device_set_pose_override_scope(bool for_app)
+{
+	pose_override_scope = for_app;
+}
+
+bool
+u_device_in_pose_override_scope(void)
+{
+	return pose_override_scope;
+}
+
+
+/*
+ *
+ * Device poses a thread holds still (fork addition).
+ *
+ */
+
+struct held_pose
+{
+	const struct xrt_device *xdev;
+	enum xrt_input_name name;
+	struct xrt_space_relation relation;
+};
+
+static U_DEVICE_THREAD_LOCAL struct held_pose held_poses[U_DEVICE_HELD_POSE_MAX];
+static U_DEVICE_THREAD_LOCAL uint32_t held_pose_count = 0;
+
+bool
+u_device_held_poses_add(const struct xrt_device *xdev,
+                        enum xrt_input_name name,
+                        const struct xrt_space_relation *relation)
+{
+	for (uint32_t i = 0; i < held_pose_count; i++) {
+		if (held_poses[i].xdev == xdev && held_poses[i].name == name) {
+			// Held already: one device has one pose.
+			return true;
+		}
+	}
+	if (held_pose_count >= U_DEVICE_HELD_POSE_MAX) {
+		return false;
+	}
+	held_poses[held_pose_count].xdev = xdev;
+	held_poses[held_pose_count].name = name;
+	held_poses[held_pose_count].relation = *relation;
+	held_pose_count++;
+	return true;
+}
+
+void
+u_device_held_poses_clear(void)
+{
+	held_pose_count = 0;
+}
+
+bool
+u_device_held_pose_get(const struct xrt_device *xdev, enum xrt_input_name name, struct xrt_space_relation *out_relation)
+{
+	for (uint32_t i = 0; i < held_pose_count; i++) {
+		if (held_poses[i].xdev == xdev && held_poses[i].name == name) {
+			*out_relation = held_poses[i].relation;
+			return true;
+		}
+	}
+	return false;
 }

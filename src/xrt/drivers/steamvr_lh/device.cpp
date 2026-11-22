@@ -342,6 +342,7 @@ ControllerDevice::ControllerDevice(vr::PropertyContainerHandle_t handle, const D
 Device::~Device()
 {
 	m_relation_history_destroy(&relation_hist);
+	m_relation_history_destroy(&override_hist);
 }
 
 void
@@ -355,6 +356,7 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 	u_device_id_assign(this);
 
 	m_relation_history_create(&relation_hist);
+	m_relation_history_create(&override_hist);
 	std::strncpy(this->serial, builder.serial, XRT_DEVICE_NAME_LEN - 1);
 	this->serial[XRT_DEVICE_NAME_LEN - 1] = 0;
 	this->tracking_origin = ctx.get();
@@ -366,12 +368,15 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 	this->supported.battery_status = true;
 	this->supported.tracking_state = true;
 	this->supported.brightness_control = true;
+	this->supported.pose_override = true;
 
 	this->xrt_device::update_inputs = u_device_noop_update_inputs;
 #define SETUP_MEMBER_FUNC(name) this->xrt_device::name = &device_bouncer<Device, &Device::name>
 	SETUP_MEMBER_FUNC(get_tracked_pose);
 	SETUP_MEMBER_FUNC(get_battery_status);
 	SETUP_MEMBER_FUNC(get_tracking_state);
+	SETUP_MEMBER_FUNC(set_pose_override);
+	SETUP_MEMBER_FUNC(get_real_pose);
 #undef SETUP_MEMBER_FUNC
 
 	this->xrt_device::destroy = [](xrt_device *xdev) {
@@ -883,11 +888,21 @@ ControllerDevice::get_hand_tracking(enum xrt_input_name name,
 		*out_timestamp_ns = desired_timestamp_ns;
 	}
 
+	// The joints are relative to the hand: an overridden controller takes its fingers along.
+	apply_pose_override(desired_timestamp_ns, &out_value->hand_pose);
+
 	return XRT_SUCCESS;
 }
 
 void
 Device::get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation)
+{
+	get_real_pose(at_timestamp_ns, out_relation);
+	apply_pose_override(at_timestamp_ns, out_relation);
+}
+
+xrt_result_t
+Device::get_real_pose(int64_t at_timestamp_ns, xrt_space_relation *out_relation)
 {
 	// A device that went dark may need its history switched between held and
 	// released if the mode changed since; cheap no-op while it's live.
@@ -895,6 +910,81 @@ Device::get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation)
 		sync_dark_pose();
 	}
 	m_relation_history_get(this->relation_hist, at_timestamp_ns, out_relation);
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+Device::set_pose_override(const xrt_pose *pose, int64_t at_timestamp_ns, int64_t timeout_ns)
+{
+	std::lock_guard lk(override_mutex);
+
+	if (pose == nullptr) {
+		if (override_until_ns.exchange(0) != 0) {
+			DEV_INFO("%s: pose override ended", this->serial);
+		}
+		m_relation_history_clear(override_hist);
+		return XRT_SUCCESS;
+	}
+
+	const int64_t now_ns = os_monotonic_get_ns();
+	const int64_t until_ns = override_until_ns.load();
+	if (until_ns == 0 || now_ns >= until_ns) {
+		// A new override: nothing to move there from, least of all the path of an old one.
+		m_relation_history_clear(override_hist);
+		DEV_INFO("%s: pose override started", this->serial);
+	}
+
+	xrt_space_relation rel = {};
+	rel.pose = *pose;
+	// Standing still at every point of the path: between two points the history interpolates, past
+	// the last one it stays there.
+	rel.relation_flags = (xrt_space_relation_flags)(XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	                                                XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+	                                                XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+	                                                XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+	                                                XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT |
+	                                                XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
+
+	// The history only takes increasing times: a pose for a time that has been passed already is
+	// the newest one all the same.
+	int64_t ts = at_timestamp_ns;
+	int64_t latest_ts = 0;
+	xrt_space_relation latest = {};
+	if (m_relation_history_get_latest(override_hist, &latest_ts, &latest) && ts <= latest_ts) {
+		ts = latest_ts + 1;
+	}
+	m_relation_history_push(override_hist, &rel, ts);
+
+	override_until_ns.store(std::max(ts, now_ns) + timeout_ns);
+	return XRT_SUCCESS;
+}
+
+void
+Device::apply_pose_override(int64_t at_timestamp_ns, xrt_space_relation *relation)
+{
+	const int64_t until_ns = override_until_ns.load(std::memory_order_relaxed);
+	// An override is what apps are shown. The compositor keeps following the real headset, so the
+	// picture stays where it is in the room instead of sticking to the face, and overlays keep the
+	// real hands to be pointed at with.
+	if (until_ns == 0 || !u_device_in_pose_override_scope()) {
+		return;
+	}
+	if (os_monotonic_get_ns() >= until_ns) {
+		// Nobody is sending poses any more: back to the device.
+		std::lock_guard lk(override_mutex);
+		if (override_until_ns.load() == until_ns) {
+			override_until_ns.store(0);
+			m_relation_history_clear(override_hist);
+			DEV_WARN("%s: pose override timed out", this->serial);
+		}
+		return;
+	}
+
+	xrt_space_relation overridden = {};
+	if (m_relation_history_get(override_hist, at_timestamp_ns, &overridden) == M_RELATION_HISTORY_RESULT_INVALID) {
+		return;
+	}
+	*relation = overridden;
 }
 
 void

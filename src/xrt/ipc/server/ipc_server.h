@@ -240,8 +240,11 @@ struct ipc_client_state
 	 * When set (by another client via
 	 * ipc_handle_system_set_client_controller_freeze targeting this client),
 	 * hand-controller pose spaces this client locates are held at the pose
-	 * captured on the freeze's rising edge, while every other client keeps
-	 * tracking the same controllers live.
+	 * the controller had on the freeze's rising edge, while every other
+	 * client keeps tracking the same controllers live. What is held is the
+	 * controller's own pose in its tracking origin's space, so the frozen
+	 * hands still move with the playspace (tracking origin and reference
+	 * space offsets), like the head and body they belong to.
 	 *
 	 * Only written by the per-client thread (locate/create_pose) except
 	 * @ref freeze_controllers and @ref freeze_epoch which are flipped under
@@ -255,10 +258,15 @@ struct ipc_client_state
 	//! Per-space: is this a hand-controller (non-head) pose space.
 	bool space_is_controller_pose[IPC_MAX_CLIENT_SPACES];
 
+	//! Per-space: the controller and the pose of it a hand-controller pose space is.
+	struct xrt_device *space_freeze_xdev[IPC_MAX_CLIENT_SPACES];
+	enum xrt_input_name space_freeze_name[IPC_MAX_CLIENT_SPACES];
+
 	//! Per-space: freeze epoch the snapshot below was captured at (0 = none).
 	uint32_t space_freeze_epoch[IPC_MAX_CLIENT_SPACES];
 
-	//! Per-space: the held relation, replayed while frozen.
+	//! Per-space: the controller's held relation (in its tracking origin's
+	//! space), located from in place of the live one while frozen.
 	struct xrt_space_relation space_freeze_relation[IPC_MAX_CLIENT_SPACES];
 
 	/*!

@@ -324,6 +324,9 @@ struct xrt_device_supported
 	bool brightness_control;
 	//! Fork addition: @ref xrt_device::power_off is implemented.
 	bool power_off;
+	//! Fork addition: @ref xrt_device::set_pose_override and
+	//! @ref xrt_device::get_real_pose are implemented.
+	bool pose_override;
 	bool compositor_info;
 	bool notify_chirality;
 
@@ -774,6 +777,60 @@ struct xrt_device
 	xrt_result_t (*power_off)(struct xrt_device *xdev);
 
 	/*!
+	 * @brief Show apps a given pose in place of where the device really is.
+	 *
+	 * Fork addition. Only valid when @ref xrt_device_supported::pose_override
+	 * is set. While an override lasts every pose of the device (all its pose
+	 * inputs, the views of a headset, the base of a hand's joints) is, for
+	 * apps, the one it would have with the device at @p pose, tracked and
+	 * standing still. Used to play a recorded pose for a device that fell off
+	 * or lost tracking while the user sleeps.
+	 *
+	 * Only for apps, headless ones included: a thread that asks for one says
+	 * so with u_device_set_pose_override_scope, and every other caller (the
+	 * compositor, overlays, clients without a session) gets the real pose. An
+	 * app so renders from the overridden head while the compositor reprojects
+	 * to the real one: the picture stays put in the room, it does not stick to
+	 * the face.
+	 *
+	 * The poses of successive calls are a path: the device is at @p pose at
+	 * @p at_timestamp_ns and moves there from the pose of the call before, so
+	 * a caller that sends poses a little ahead of time gets smooth motion at
+	 * any rate. The first pose of an override applies at once.
+	 *
+	 * The override ends by itself @p timeout_ns after @p at_timestamp_ns
+	 * unless another pose comes, so a caller that dies gives the device back.
+	 *
+	 * @param[in] xdev            The device.
+	 * @param[in] pose            The pose to report, in the space
+	 *                            @ref xrt_device::get_real_pose reports in.
+	 *                            NULL ends the override now.
+	 * @param[in] at_timestamp_ns When the device is at @p pose, monotonic.
+	 * @param[in] timeout_ns      How long after @p at_timestamp_ns the
+	 *                            override lasts without a new pose.
+	 */
+	xrt_result_t (*set_pose_override)(struct xrt_device *xdev,
+	                                  const struct xrt_pose *pose,
+	                                  int64_t at_timestamp_ns,
+	                                  int64_t timeout_ns);
+
+	/*!
+	 * @brief Where the device really is, also while its pose is overridden.
+	 *
+	 * Fork addition. Only valid when @ref xrt_device_supported::pose_override
+	 * is set. The pose of the device itself in its tracking origin's space,
+	 * before the offsets of its pose inputs: the space the poses given to
+	 * @ref xrt_device::set_pose_override are in.
+	 *
+	 * @param[in]  xdev            The device.
+	 * @param[in]  at_timestamp_ns When, monotonic.
+	 * @param[out] out_relation    The relation read.
+	 */
+	xrt_result_t (*get_real_pose)(struct xrt_device *xdev,
+	                              int64_t at_timestamp_ns,
+	                              struct xrt_space_relation *out_relation);
+
+	/*!
 	 * @brief Gets the compositor info for a device for the given mode.
 	 *
 	 * This function should never block, and never wait on congested locks.
@@ -1209,6 +1266,47 @@ xrt_device_power_off(struct xrt_device *xdev)
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	return xdev->power_off(xdev);
+}
+
+/*!
+ * Helper function for @ref xrt_device::set_pose_override.
+ *
+ * Returns @ref XRT_ERROR_FEATURE_NOT_SUPPORTED for devices whose pose can't be
+ * overridden. @p pose may be NULL, which ends the override.
+ *
+ * @copydoc xrt_device::set_pose_override
+ *
+ * @public @memberof xrt_device
+ */
+static inline xrt_result_t
+xrt_device_set_pose_override(struct xrt_device *xdev,
+                             const struct xrt_pose *pose,
+                             int64_t at_timestamp_ns,
+                             int64_t timeout_ns)
+{
+	if (!xdev->supported.pose_override || xdev->set_pose_override == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	return xdev->set_pose_override(xdev, pose, at_timestamp_ns, timeout_ns);
+}
+
+/*!
+ * Helper function for @ref xrt_device::get_real_pose.
+ *
+ * Returns @ref XRT_ERROR_FEATURE_NOT_SUPPORTED for devices whose pose can't be
+ * overridden.
+ *
+ * @copydoc xrt_device::get_real_pose
+ *
+ * @public @memberof xrt_device
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_device_get_real_pose(struct xrt_device *xdev, int64_t at_timestamp_ns, struct xrt_space_relation *out_relation)
+{
+	if (!xdev->supported.pose_override || xdev->get_real_pose == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	return xdev->get_real_pose(xdev, at_timestamp_ns, out_relation);
 }
 
 /*!

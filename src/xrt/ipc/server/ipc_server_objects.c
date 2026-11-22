@@ -348,6 +348,7 @@ ipc_server_objects_get_xspc_id_or_add(volatile struct ipc_client_state *ics, str
 			 * space creation tags it, whichever path created this space.
 			 */
 			ics->space_is_controller_pose[index] = false;
+			ics->space_freeze_xdev[index] = NULL;
 			ics->space_freeze_epoch[index] = 0;
 
 			*out_id = index;
@@ -376,6 +377,7 @@ ipc_server_objects_destroy_xspc(volatile struct ipc_client_state *ics, uint32_t 
 	xrt_space_reference(xspc_ptr, NULL);
 
 	ics->space_is_controller_pose[id] = false;
+	ics->space_freeze_xdev[id] = NULL;
 	ics->space_freeze_epoch[id] = 0;
 
 	return XRT_SUCCESS;

@@ -274,6 +274,75 @@ u_device_get_hold_pose_when_off(void);
 void
 u_device_set_hold_pose_when_off(bool hold);
 
+/*!
+ * Say whether this thread asks devices for poses on behalf of an app. A pose
+ * override (@ref xrt_device::set_pose_override) is what the app is shown; on
+ * every other thread (the compositor's, an overlay's, that of a client without
+ * a session) a device
+ * reports where it really is. So the app renders from the overridden head
+ * while the compositor still follows the real one, and overlays can be
+ * pointed at with hands the app sees somewhere else.
+ *
+ * Per thread, off until set. The IPC server sets it for each client's thread
+ * before every call it handles.
+ *
+ * @ingroup aux_util
+ */
+void
+u_device_set_pose_override_scope(bool for_app);
+
+/*!
+ * Whether pose overrides apply to what this thread asks devices, for drivers
+ * that implement @ref xrt_device::set_pose_override.
+ *
+ * @see u_device_set_pose_override_scope
+ * @ingroup aux_util
+ */
+bool
+u_device_in_pose_override_scope(void);
+
+//! How many device poses a thread can hold still at once.
+#define U_DEVICE_HELD_POSE_MAX 16
+
+/*!
+ * Hold a device's pose still for what this thread locates next: until
+ * @ref u_device_held_poses_clear the space overseer takes @p relation for the
+ * pose @p name of @p xdev in place of asking the device.
+ *
+ * The relation is the device's own, in its tracking origin's space, so what
+ * sits above the device still applies: a controller frozen this way moves
+ * with the playspace when the tracking origin or a reference space is offset,
+ * like the rest of the user does. Per thread; the relation is copied.
+ *
+ * @return false when the table is full (the pose is then not held).
+ * @ingroup aux_util
+ */
+bool
+u_device_held_poses_add(const struct xrt_device *xdev,
+                        enum xrt_input_name name,
+                        const struct xrt_space_relation *relation);
+
+/*!
+ * Let go of every pose this thread holds still.
+ *
+ * @see u_device_held_poses_add
+ * @ingroup aux_util
+ */
+void
+u_device_held_poses_clear(void);
+
+/*!
+ * The relation this thread holds the pose @p name of @p xdev at, if it holds
+ * it: for the code that would otherwise ask the device.
+ *
+ * @see u_device_held_poses_add
+ * @ingroup aux_util
+ */
+bool
+u_device_held_pose_get(const struct xrt_device *xdev,
+                       enum xrt_input_name name,
+                       struct xrt_space_relation *out_relation);
+
 #ifdef __cplusplus
 }
 #endif

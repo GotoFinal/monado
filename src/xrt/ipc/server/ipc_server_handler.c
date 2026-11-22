@@ -10,6 +10,8 @@
  * @ingroup ipc_server
  */
 
+#include "math/m_api.h"
+
 #include "util/u_device.h"
 #include "util/u_misc.h"
 #include "util/u_handles.h"
@@ -74,14 +76,17 @@ is_controller_pose_space(struct xrt_device *xdev, enum xrt_input_name name)
 
 /*!
  * NemuriXR controller-freeze: if this client has its controllers frozen and the
- * given space is a tagged hand-controller pose space, hold @p out_relation at the
- * pose captured on the freeze's rising edge (velocities zeroed). No-op otherwise,
- * so all other clients keep getting live poses for the same controllers.
+ * given space is a tagged hand-controller pose space, make what this thread
+ * locates next take the controller's pose from the freeze's rising edge
+ * (velocities zeroed) in place of the live one. No-op otherwise, so all other
+ * clients keep getting live poses for the same controllers.
+ *
+ * The held pose is the controller's own, in its tracking origin's space: the
+ * locate still applies the tracking origin and reference space offsets, so
+ * frozen hands move with the playspace. Pair with u_device_held_poses_clear().
  */
 static void
-apply_controller_freeze(volatile struct ipc_client_state *ics_v,
-                        uint32_t space_id,
-                        struct xrt_space_relation *out_relation)
+hold_frozen_controller(volatile struct ipc_client_state *ics_v, uint32_t space_id, int64_t at_timestamp)
 {
 	if (!ics_v->freeze_controllers || space_id >= IPC_MAX_CLIENT_SPACES) {
 		return;
@@ -89,13 +94,18 @@ apply_controller_freeze(volatile struct ipc_client_state *ics_v,
 
 	// Only this client's own per-client thread touches these arrays.
 	struct ipc_client_state *ics = (struct ipc_client_state *)ics_v;
-	if (!ics->space_is_controller_pose[space_id]) {
+	struct xrt_device *xdev = ics->space_freeze_xdev[space_id];
+	if (!ics->space_is_controller_pose[space_id] || xdev == NULL) {
 		return;
 	}
+	enum xrt_input_name name = ics->space_freeze_name[space_id];
 
 	if (ics->space_freeze_epoch[space_id] != ics->freeze_epoch) {
-		// Rising edge for this space: snapshot the current pose, then hold it.
-		struct xrt_space_relation held = *out_relation;
+		// Rising edge for this space: snapshot where the controller is, then hold it.
+		struct xrt_space_relation held = XRT_SPACE_RELATION_ZERO;
+		if (xrt_device_get_tracked_pose(xdev, name, at_timestamp, &held) != XRT_SUCCESS) {
+			return;
+		}
 		held.relation_flags = (enum xrt_space_relation_flags)(
 		    held.relation_flags &
 		    ~(XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT));
@@ -105,7 +115,7 @@ apply_controller_freeze(volatile struct ipc_client_state *ics_v,
 		ics->space_freeze_epoch[space_id] = ics->freeze_epoch;
 	}
 
-	*out_relation = ics->space_freeze_relation[space_id];
+	u_device_held_poses_add(xdev, name, &ics->space_freeze_relation[space_id]);
 }
 
 
@@ -122,6 +132,8 @@ ipc_server_tag_controller_pose_space(volatile struct ipc_client_state *ics,
 	// Only this client's own per-client thread touches these arrays.
 	struct ipc_client_state *ncs = (struct ipc_client_state *)ics;
 	ncs->space_is_controller_pose[space_id] = is_controller_pose_space(xdev, name);
+	ncs->space_freeze_xdev[space_id] = xdev;
+	ncs->space_freeze_name[space_id] = name;
 	// Reset the snapshot epoch in case this slot held a different space before.
 	ncs->space_freeze_epoch[space_id] = 0;
 }
@@ -749,6 +761,10 @@ ipc_handle_space_locate_space(volatile struct ipc_client_state *ics,
 
 	GET_XSPC_OR_RETURN(ics, space_id, space);
 
+	// NemuriXR: hold frozen hand-controller spaces still for this client.
+	hold_frozen_controller(ics, space_id, at_timestamp);
+	hold_frozen_controller(ics, base_space_id, at_timestamp);
+
 	xrt_result_t xret = xrt_space_overseer_locate_space( //
 	    xso,                                             //
 	    base_space,                                      //
@@ -758,8 +774,7 @@ ipc_handle_space_locate_space(volatile struct ipc_client_state *ics,
 	    offset,                                          //
 	    out_relation);                                   //
 
-	// NemuriXR: hold frozen hand-controller spaces still for this client.
-	apply_controller_freeze(ics, space_id, out_relation);
+	u_device_held_poses_clear();
 
 	return xret;
 }
@@ -838,6 +853,12 @@ ipc_handle_space_locate_spaces(volatile struct ipc_client_state *ics,
 			                  out_locate_spaces);
 		}
 	}
+	// NemuriXR: hold frozen hand-controller spaces still for this client.
+	hold_frozen_controller(ics, base_space_id, at_timestamp);
+	for (uint32_t i = 0; i < space_count; i++) {
+		hold_frozen_controller(ics, space_ids[i], at_timestamp);
+	}
+
 	xret = xrt_space_overseer_locate_spaces( //
 	    xso,                                 //
 	    base_space,                          //
@@ -848,10 +869,7 @@ ipc_handle_space_locate_spaces(volatile struct ipc_client_state *ics,
 	    offsets,                             //
 	    out_relations);                      //
 
-	// NemuriXR: hold frozen hand-controller spaces still for this client.
-	for (uint32_t i = 0; i < space_count; i++) {
-		apply_controller_freeze(ics, space_ids[i], &out_relations[i]);
-	}
+	u_device_held_poses_clear();
 
 	xret = ipc_send(imc, out_relations, sizeof(struct xrt_space_relation) * space_count);
 	if (xret != XRT_SUCCESS) {
@@ -3002,6 +3020,41 @@ ipc_handle_device_power_off(volatile struct ipc_client_state *ics, uint32_t id)
 	IPC_INFO(ics->server, "Client %u asked to turn off device %u (%s)", ics->client_state.id, id, xdev->str);
 
 	return xrt_device_power_off(xdev);
+}
+
+xrt_result_t
+ipc_handle_device_set_pose_override(volatile struct ipc_client_state *ics,
+                                    uint32_t id,
+                                    bool active,
+                                    const struct xrt_pose *pose,
+                                    int64_t at_timestamp,
+                                    int64_t timeout_ns)
+{
+	struct xrt_device *xdev = NULL;
+	GET_XDEV_OR_RETURN(ics, id, xdev);
+
+	if (!active) {
+		return xrt_device_set_pose_override(xdev, NULL, 0, 0);
+	}
+
+	// A pose that is no pose would go to every app as it is.
+	if (!math_pose_validate(pose) || timeout_ns <= 0) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	return xrt_device_set_pose_override(xdev, pose, at_timestamp, timeout_ns);
+}
+
+xrt_result_t
+ipc_handle_device_get_real_pose(volatile struct ipc_client_state *ics,
+                                uint32_t id,
+                                int64_t at_timestamp,
+                                struct xrt_space_relation *out_relation)
+{
+	struct xrt_device *xdev = NULL;
+	GET_XDEV_OR_RETURN(ics, id, xdev);
+
+	return xrt_device_get_real_pose(xdev, at_timestamp, out_relation);
 }
 
 xrt_result_t

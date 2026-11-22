@@ -244,6 +244,25 @@ xrt_result_t
 u_device_ni_power_off(struct xrt_device *xdev);
 
 /*!
+ * Not implemented function for @ref xrt_device::set_pose_override.
+ *
+ * @ingroup aux_util
+ */
+xrt_result_t
+u_device_ni_set_pose_override(struct xrt_device *xdev,
+                              const struct xrt_pose *pose,
+                              int64_t at_timestamp_ns,
+                              int64_t timeout_ns);
+
+/*!
+ * Not implemented function for @ref xrt_device::get_real_pose.
+ *
+ * @ingroup aux_util
+ */
+xrt_result_t
+u_device_ni_get_real_pose(struct xrt_device *xdev, int64_t at_timestamp_ns, struct xrt_space_relation *out_relation);
+
+/*!
  * Not implemented function for @ref xrt_device::get_compositor_info.
  *
  * @ingroup aux_util

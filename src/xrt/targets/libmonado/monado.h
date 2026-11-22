@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 16
+#define MND_API_VERSION_MINOR 17
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -107,6 +107,10 @@ typedef enum mnd_property
 	//! Supported in version 1.16.0 and above. Supported by devices: what kind
 	//! of device it is, a @ref mnd_device_type_t.
 	MND_PROPERTY_DEVICE_TYPE_U32 = 7,
+
+	//! Supported in version 1.17.0 and above. Supported by devices: its pose
+	//! can be overridden with @ref mnd_root_set_device_pose_override.
+	MND_PROPERTY_SUPPORTS_POSE_OVERRIDE_BOOL = 8,
 
 	//! Supported in version 1.8.0 and above. Supported by clients.
 	MND_PROPERTY_SUPPORTS_VIEW_CONFIGURATION_CHANGE_BOOL = 100,
@@ -822,6 +826,85 @@ mnd_root_get_device_tracking_state(mnd_root_t *root, uint32_t device_index, bool
  */
 mnd_result_t
 mnd_root_power_off_device(mnd_root_t *root, uint32_t device_index);
+
+/*!
+ * Show apps a given pose in place of where a device really is, as a tracked
+ * device standing still at that pose. Made to play a recorded pose for a
+ * headset, controller or tracker that fell off or lost tracking while the
+ * user sleeps.
+ *
+ * Only apps see it. Overlay sessions and the compositor keep the real pose,
+ * and so do the calls of this library: an app renders from the overridden
+ * head while the compositor reprojects its picture to the real one, so the
+ * picture stays put in the room instead of sticking to the face, and overlays
+ * can still be pointed at with hands the app sees somewhere else.
+ *
+ * The poses of successive calls are a path. The device is at @p pose
+ * @p reach_in_ns from now and moves there from the pose of the call before,
+ * so poses sent a little ahead of time (more than the time between two calls
+ * plus what apps predict ahead, 100 ms is plenty at 30 calls a second) give
+ * smooth motion. The first pose of an override applies at once.
+ *
+ * The override ends by itself @p timeout_ns after the pose is reached unless
+ * another call comes: a caller has to keep calling, and one that dies gives
+ * the device back. @ref mnd_root_clear_device_pose_override ends it now.
+ *
+ * The pose is in the space @ref mnd_root_get_device_real_pose reports in.
+ * Whether a device can be overridden:
+ * @ref MND_PROPERTY_SUPPORTS_POSE_OVERRIDE_BOOL.
+ *
+ * Supported in version 1.17 and above.
+ *
+ * @param root          The libmonado state.
+ * @param device_index  Index of the device.
+ * @param pose          The pose to report.
+ * @param reach_in_ns   In how long the device is at @p pose, 0 or more.
+ * @param timeout_ns    How long the override lasts after that without
+ *                      another call, more than 0.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         device's pose can't be overridden, MND_ERROR_INVALID_VALUE for a
+ *         pose that is none or a time out of range.
+ */
+mnd_result_t
+mnd_root_set_device_pose_override(
+    mnd_root_t *root, uint32_t device_index, const mnd_pose_t *pose, int64_t reach_in_ns, int64_t timeout_ns);
+
+/*!
+ * End a device's pose override, see @ref mnd_root_set_device_pose_override:
+ * apps see where it is again. Nothing happens to a device that has none.
+ *
+ * Supported in version 1.17 and above.
+ *
+ * @param root          The libmonado state.
+ * @param device_index  Index of the device.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         device's pose can't be overridden.
+ */
+mnd_result_t
+mnd_root_clear_device_pose_override(mnd_root_t *root, uint32_t device_index);
+
+/*!
+ * Get where a device really is right now, also while its pose is overridden:
+ * the pose of the device itself in its tracking origin's space, before the
+ * offsets of its pose inputs (@ref mnd_root_get_device_pose reports the first
+ * of those) and before origin and reference space offsets. Poses for
+ * @ref mnd_root_set_device_pose_override are in this space.
+ *
+ * Supported in version 1.17 and above.
+ *
+ * @param root          The libmonado state.
+ * @param device_index  Index of the device.
+ * @param out_pose      Pointer to populate with the pose.
+ * @param out_tracked   Pointer to populate with whether both position and
+ *                      orientation are tracked right now.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_UNSUPPORTED_OPERATION if the
+ *         device's pose can't be overridden.
+ */
+mnd_result_t
+mnd_root_get_device_real_pose(mnd_root_t *root, uint32_t device_index, mnd_pose_t *out_pose, bool *out_tracked);
 
 /*!
  * Get where a device is right now: the pose of its first pose input (the head

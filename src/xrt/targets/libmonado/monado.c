@@ -30,6 +30,7 @@
 
 #include <limits.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <assert.h>
 #include <math.h>
 
@@ -684,6 +685,7 @@ mnd_root_get_device_info_bool(mnd_root_t *root, uint32_t device_index, mnd_prope
 	case MND_PROPERTY_SUPPORTS_ORIENTATION_BOOL: *out_bool = device_info->supported.orientation_tracking; break;
 	case MND_PROPERTY_SUPPORTS_BRIGHTNESS_BOOL: *out_bool = device_info->supported.brightness_control; break;
 	case MND_PROPERTY_SUPPORTS_POWER_OFF_BOOL: *out_bool = device_info->supported.power_off; break;
+	case MND_PROPERTY_SUPPORTS_POSE_OVERRIDE_BOOL: *out_bool = device_info->supported.pose_override; break;
 	default: PE("Is not a valid boolean property (%u)", prop); return MND_ERROR_INVALID_PROPERTY;
 	}
 
@@ -1030,6 +1032,107 @@ mnd_root_power_off_device(mnd_root_t *root, uint32_t device_index)
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}
+}
+
+//! How far ahead a pose override may be sent, and how long it may last without a new pose.
+#define MND_POSE_OVERRIDE_MAX_NS (10 * (int64_t)U_TIME_1S_IN_NS)
+
+mnd_result_t
+mnd_root_set_device_pose_override(
+    mnd_root_t *root, uint32_t device_index, const mnd_pose_t *pose, int64_t reach_in_ns, int64_t timeout_ns)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_DEVICE_INDEX(device_index);
+	CHECK_NOT_NULL(pose);
+
+	if (!root->device_infos[device_index].supported.pose_override) {
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	}
+	if (reach_in_ns < 0 || reach_in_ns > MND_POSE_OVERRIDE_MAX_NS || timeout_ns <= 0 ||
+	    timeout_ns > MND_POSE_OVERRIDE_MAX_NS) {
+		PE("Time out of range (reach in %" PRId64 " ns, timeout %" PRId64 " ns)", reach_in_ns, timeout_ns);
+		return MND_ERROR_INVALID_VALUE;
+	}
+
+	const struct xrt_pose xpose = {
+	    .orientation = {pose->orientation.x, pose->orientation.y, pose->orientation.z, pose->orientation.w},
+	    .position = {pose->position.x, pose->position.y, pose->position.z},
+	};
+
+	// The IPC call takes the service's device id, not our list index.
+	uint32_t device_id = root->device_list.devices[device_index].id;
+
+	xrt_result_t xret = ipc_call_device_set_pose_override(&root->ipc_c, device_id, true, &xpose,
+	                                                      os_monotonic_get_ns() + reach_in_ns, timeout_ns);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_FEATURE_NOT_SUPPORTED: return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_INVALID_ARGUMENT: return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_clear_device_pose_override(mnd_root_t *root, uint32_t device_index)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_DEVICE_INDEX(device_index);
+
+	if (!root->device_infos[device_index].supported.pose_override) {
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	}
+
+	// The IPC call takes the service's device id, not our list index.
+	uint32_t device_id = root->device_list.devices[device_index].id;
+
+	const struct xrt_pose none = XRT_POSE_IDENTITY;
+	xrt_result_t xret = ipc_call_device_set_pose_override(&root->ipc_c, device_id, false, &none, 0, 0);
+	switch (xret) {
+	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_FEATURE_NOT_SUPPORTED: return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_device_real_pose(mnd_root_t *root, uint32_t device_index, mnd_pose_t *out_pose, bool *out_tracked)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_DEVICE_INDEX(device_index);
+	CHECK_NOT_NULL(out_pose);
+	CHECK_NOT_NULL(out_tracked);
+
+	if (!root->device_infos[device_index].supported.pose_override) {
+		return MND_ERROR_UNSUPPORTED_OPERATION;
+	}
+
+	// The IPC call takes the service's device id, not our list index.
+	uint32_t device_id = root->device_list.devices[device_index].id;
+
+	struct xrt_space_relation rel = {0};
+	xrt_result_t xret = ipc_call_device_get_real_pose(&root->ipc_c, device_id, os_monotonic_get_ns(), &rel);
+	switch (xret) {
+	case XRT_SUCCESS: break;
+	case XRT_ERROR_FEATURE_NOT_SUPPORTED: return MND_ERROR_UNSUPPORTED_OPERATION;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
+	}
+
+	out_pose->orientation.x = rel.pose.orientation.x;
+	out_pose->orientation.y = rel.pose.orientation.y;
+	out_pose->orientation.z = rel.pose.orientation.z;
+	out_pose->orientation.w = rel.pose.orientation.w;
+	out_pose->position.x = rel.pose.position.x;
+	out_pose->position.y = rel.pose.position.y;
+	out_pose->position.z = rel.pose.position.z;
+
+	const enum xrt_space_relation_flags tracked =
+	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+	*out_tracked = (rel.relation_flags & tracked) == tracked;
+
+	return MND_SUCCESS;
 }
 
 mnd_result_t

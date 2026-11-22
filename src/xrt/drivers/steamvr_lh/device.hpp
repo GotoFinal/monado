@@ -125,9 +125,17 @@ public:
 	void
 	update_pose(const vr::DriverPose_t &newPose) const;
 
-	//! Helper to use the @ref m_relation_history member.
+	//! The device's pose: where it is, or for an app's thread the pose it is overridden with.
 	void
 	get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation);
+
+	//! Maps to @ref xrt_device::get_real_pose: where it is, overridden or not.
+	xrt_result_t
+	get_real_pose(int64_t at_timestamp_ns, xrt_space_relation *out_relation);
+
+	//! Maps to @ref xrt_device::set_pose_override.
+	xrt_result_t
+	set_pose_override(const xrt_pose *pose, int64_t at_timestamp_ns, int64_t timeout_ns);
 
 	vr::ETrackedPropertyError
 	handle_properties(const vr::PropertyWrite_t *batch, uint32_t count);
@@ -239,6 +247,22 @@ private:
 	void
 	sync_dark_pose() const;
 
+	/*
+	 * A pose reported in place of the real one (xrt_device::set_pose_override):
+	 * the path the caller sent, and until when it lasts (monotonic ns, 0 when
+	 * there is none). The history has its own lock; the mutex keeps a new
+	 * path from being started twice.
+	 */
+	m_relation_history *override_hist;
+	std::mutex override_mutex;
+	std::atomic<int64_t> override_until_ns{0};
+
+protected:
+	//! Replace @p relation by the override's pose, if one lasts and this thread asks for an app.
+	void
+	apply_pose_override(int64_t at_timestamp_ns, xrt_space_relation *relation);
+
+private:
 	void
 	init_chaperone(const std::string &steam_install);
 };

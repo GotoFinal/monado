@@ -269,6 +269,26 @@
 		]
 	},
 
+	"device_set_pose_override": {
+		"in": [
+			{"name": "id", "type": "uint32_t"},
+			{"name": "active", "type": "bool"},
+			{"name": "pose", "type": "struct xrt_pose"},
+			{"name": "at_timestamp", "type": "int64_t"},
+			{"name": "timeout_ns", "type": "int64_t"}
+		]
+	},
+
+	"device_get_real_pose": {
+		"in": [
+			{"name": "id", "type": "uint32_t"},
+			{"name": "at_timestamp", "type": "int64_t"}
+		],
+		"out": [
+			{"name": "relation", "type": "struct xrt_space_relation"}
+		]
+	},
+
 	"device_get_primary_pose": {
 		"in": [
 			{"name": "id", "type": "uint32_t"},

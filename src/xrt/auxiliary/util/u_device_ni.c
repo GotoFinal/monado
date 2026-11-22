@@ -218,6 +218,23 @@ u_device_ni_power_off(struct xrt_device *xdev)
 }
 
 xrt_result_t
+u_device_ni_set_pose_override(struct xrt_device *xdev,
+                              const struct xrt_pose *pose,
+                              int64_t at_timestamp_ns,
+                              int64_t timeout_ns)
+{
+	E(set_pose_override);
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+xrt_result_t
+u_device_ni_get_real_pose(struct xrt_device *xdev, int64_t at_timestamp_ns, struct xrt_space_relation *out_relation)
+{
+	E(get_real_pose);
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+xrt_result_t
 u_device_ni_get_compositor_info(struct xrt_device *xdev,
                                 const struct xrt_device_compositor_mode *mode,
                                 struct xrt_device_compositor_info *out_info)
