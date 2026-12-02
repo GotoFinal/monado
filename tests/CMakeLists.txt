@@ -28,6 +28,7 @@ set(tests
     tests_relation_history
     tests_sink_bridge
     tests_space_overseer
+    tests_system_context
     tests_tracking_origin
     tests_tracking_origin_id
     tests_vec3_angle
@@ -96,6 +97,7 @@ target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_relation_history PRIVATE aux_math)
 target_link_libraries(tests_sink_bridge PRIVATE base_sinks)
 target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base)
+target_link_libraries(tests_system_context PRIVATE xrt-interfaces base aux_glue)
 target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
 target_link_libraries(tests_tracking_origin_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_pose PRIVATE aux_math)
