@@ -9,6 +9,8 @@ add_library(
 	b_session.h
 	b_system.c
 	b_system.h
+	b_system_context.c
+	b_system_context.h
 	)
 target_include_directories(base_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
