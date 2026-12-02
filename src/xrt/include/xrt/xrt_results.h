@@ -305,4 +305,28 @@ typedef enum xrt_result
 	 * @ref xrt_allocation_collection_get_vk_images.
 	 */
 	XRT_ERROR_INVALID_CONTEXT_FOR_TYPE = -50,
+
+	/*!
+	 * The system context has entered teardown (`BREAKING_APART`) and no
+	 * longer accepts node additions or removals.
+	 */
+	XRT_ERROR_SYSTEM_CONTEXT_TEARING_DOWN = -51,
+
+	/*!
+	 * The system node has already been added to this system context.
+	 */
+	XRT_ERROR_SYSTEM_NODE_ALREADY_ADDED = -52,
+
+	/*!
+	 * The system node has not been added to this system context, or has
+	 * already been removed.
+	 */
+	XRT_ERROR_SYSTEM_NODE_NOT_ADDED = -53,
+
+	/*!
+	 * A fixed limit of the system context was reached, such as the maximum
+	 * number of nodes. Only caused by programmer error, never by normal
+	 * operation.
+	 */
+	XRT_ERROR_SYSTEM_CONTEXT_LIMIT_REACHED = -54,
 } xrt_result_t;
