@@ -14,6 +14,8 @@
 #include "xrt/xrt_session.h"
 #include "os/os_threading.h"
 
+#include "b_system_context.h"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +47,9 @@ struct b_system_session_pair
 struct b_system
 {
 	struct xrt_system base;
+
+	//! Context coordinating ownership and two-phase teardown of system nodes.
+	struct b_system_context ctx;
 
 	//! Pushes events to all sessions created from this system.
 	struct xrt_session_event_sink broadcast;
@@ -91,10 +96,10 @@ b_system_init(struct b_system *bsys, void (*destroy_fn)(struct xrt_system *));
 
 /*!
  * Finalizes a @ref b_system struct when used as a parent class, only to be used
- * by base class. This will not free the @ref b_system pointer itself but will
- * free any resources created by the default implementation functions. Not
- * needed to be called if created by @ref b_system_create, instead use
- * xrt_system::destroy.
+ * by base class. Finalizes @ref b_system::ctx (tearing down all registered
+ * system nodes) and frees any resources created by the default implementation
+ * functions, without freeing the @ref b_system pointer itself. Not needed to be
+ * called if created by @ref b_system_create, instead use xrt_system::destroy.
  *
  * @protected @memberof b_system
  * @ingroup aux_util
@@ -154,7 +159,7 @@ b_system_fill_properties(struct b_system *bsys, const char *name);
  * @param[in,out] bsys_ptr A pointer to the @ref b_system_create allocated
  * struct pointer.
  *
- * Will destroy the system devices if @p *bsys_ptr is not NULL. Will then set
+ * Will destroy the system if @p *bsys_ptr is not NULL. Will then set
  * @p *bsys_ptr to NULL.
  *
  * @public @memberof b_system

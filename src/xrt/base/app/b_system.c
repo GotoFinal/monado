@@ -136,7 +136,11 @@ b_system_init(struct b_system *bsys, void (*destroy_fn)(struct xrt_system *))
 	bsys->sessions.pairs = U_TYPED_ARRAY_CALLOC(struct b_system_session_pair, bsys->sessions.capacity);
 	if (bsys->sessions.pairs == NULL) {
 		U_LOG_E("Failed to allocate session array");
-		return false;
+		goto err;
+	}
+
+	if (!b_system_context_init(&bsys->ctx)) {
+		goto err_pairs;
 	}
 
 	// b_system fields.
@@ -144,11 +148,23 @@ b_system_init(struct b_system *bsys, void (*destroy_fn)(struct xrt_system *))
 	assert(ret == 0);
 
 	return true;
+
+err_pairs:
+	free(bsys->sessions.pairs);
+	bsys->sessions.pairs = NULL;
+
+err:
+	bsys->sessions.capacity = 0;
+
+	return false;
 }
 
 void
 b_system_fini(struct b_system *bsys)
 {
+	// Tear down registered nodes first while b_system is still intact.
+	b_system_context_fini(&bsys->ctx);
+
 	// Just in case, should never happen.
 	if (bsys->sessions.count > 0) {
 		U_LOG_E("Number of sessions not zero, things will crash!");

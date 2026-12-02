@@ -53,13 +53,14 @@ struct xrt_system_properties
 
 /*!
  * A system is a collection of devices, policies and optionally a compositor
- * that is organised into a chosive group that is usable by one user, most of
+ * that is organised into a cohesive group that is usable by one user, most of
  * the functionality of a system is exposed through other objects, this is the
- * main object. It is from this you create sessions that is used to by apps to
+ * main object. It is from this you create sessions that are used by apps to
  * interact with the "system".
  *
- * Sibling objects: @ref xrt_system_devices, @ref xrt_system_compositor and
- * @ref xrt_space_overseer.
+ * The @ref xrt_system owns its sibling system components (@ref xrt_system_devices,
+ * @ref xrt_space_overseer, @ref xrt_system_compositor, etc.) and tears them
+ * down in a coordinated manner when @ref xrt_system_destroy is called.
  *
  * @ingroup xrt_iface
  */
@@ -80,8 +81,10 @@ struct xrt_system
 	                               struct xrt_compositor_native **out_xcn);
 
 	/*!
-	 * Destroy the system, must be destroyed after system devices and system
-	 * compositor has been destroyed.
+	 * Destroy the system and all sibling system components owned by it
+	 * (@ref xrt_system_devices, @ref xrt_space_overseer,
+	 * @ref xrt_system_compositor, etc.). All sessions created from this
+	 * system must be destroyed before destroying the system.
 	 *
 	 * Code consuming this interface should use @ref xrt_system_destroy.
 	 *
