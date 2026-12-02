@@ -56,6 +56,8 @@ State Trackers consume implementations of these APIs provided by other modules.
 
 * @ref understanding-targets - How the components of Monado (`xrt_instance`,
   IPC, OpenXR, etc) are brought together for use.
+* @ref hotplug - System ownership, @ref xrt_system_context two-phase teardown,
+  and hotplug topology-change rundown.
 * @ref ipc-design
 * @ref frame-pacing
 * @ref htc-drivers - How the various drivers for HTC headsets interact with

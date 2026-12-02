@@ -1,0 +1,14 @@
+%% Copyright 2026, NVIDIA CORPORATION.
+%% SPDX-License-Identifier: BSL-1.0
+
+stateDiagram-v2
+    [*] --> RUNNING
+    RUNNING --> RUNNING: change_enter (out=true, count++) / change_leave (count--)
+    RUNNING --> RUNNING: node_add / node_remove
+    RUNNING --> DRAINING: b_system_context_fini()
+    DRAINING --> DRAINING: change_enter (out=false)
+    DRAINING --> DRAINING: in-flight node_add / node_remove
+    DRAINING --> DRAINING: in-flight change_leave (count--)
+    DRAINING --> BREAKING_APART: count == 0
+    BREAKING_APART --> BREAKING_APART: change_enter (out=false)
+    BREAKING_APART --> [*]: LIFO break_apart() then LIFO destroy()
