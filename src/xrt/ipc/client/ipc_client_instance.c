@@ -169,32 +169,45 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 	xret = ipc_call_system_devices_get_list(&ii->ipc_c, &device_list);
 	IPC_CHK_AND_RET(&ii->ipc_c, xret, "ipc_call_system_devices_get_list");
 
-	// Create client devices for each device in the list
-	uint32_t count = 0;
+	/*
+	 * static_xdevs on the server is always compacted (contiguous
+	 * 0..device_count - 1), and role indices in shared memory (ism->roles)
+	 * as well as get_roles index directly into static_xdevs[]. Do not
+	 * compact or shift indices on failure; abort system creation instead.
+	 */
+	if (device_list.device_count > ARRAY_SIZE(xsysd->static_xdevs)) {
+		IPC_ERROR(&ii->ipc_c, "Server returned too many devices (%u > %zu)", device_list.device_count,
+		          ARRAY_SIZE(xsysd->static_xdevs));
+		xret = XRT_ERROR_IPC_FAILURE;
+		goto err_destroy;
+	}
+
+	// Create client devices for each device in the list.
 	struct ipc_client_tracking_origin_manager *ictom = &icsd->tracking_origin_manager;
 	for (uint32_t i = 0; i < device_list.device_count; i++) {
 		struct ipc_device_list_entry *entry = &device_list.devices[i];
 
-		// Create the appropriate device type
+		// Create the appropriate device type.
 		if (entry->device_type == XRT_DEVICE_TYPE_HMD) {
-			xsysd->static_xdevs[count] = ipc_client_hmd_create(&ii->ipc_c, ictom, entry->id);
+			xsysd->static_xdevs[i] = ipc_client_hmd_create(&ii->ipc_c, ictom, entry->id);
 		} else {
-			xsysd->static_xdevs[count] = ipc_client_device_create(&ii->ipc_c, ictom, entry->id);
+			xsysd->static_xdevs[i] = ipc_client_device_create(&ii->ipc_c, ictom, entry->id);
 		}
 
-		// Check if device creation succeeded
-		if (xsysd->static_xdevs[count] != NULL) {
-			count++;
-		} else {
+		// Fail system creation if any device fails to avoid shifting indices.
+		if (xsysd->static_xdevs[i] == NULL) {
 			IPC_ERROR(&ii->ipc_c, "Failed to create device %u", i);
+			xret = XRT_ERROR_IPC_FAILURE;
+			goto err_destroy;
 		}
 	}
-	xsysd->static_xdev_count = count;
+	xsysd->static_xdev_count = device_list.device_count;
 
 #define SET_ROLE(ROLE)                                                                                                 \
 	do {                                                                                                           \
 		int32_t index = ii->ipc_c.ism->roles.ROLE;                                                             \
-		xsysd->static_roles.ROLE = index >= 0 ? xsysd->static_xdevs[index] : NULL;                             \
+		xsysd->static_roles.ROLE =                                                                             \
+		    (index >= 0 && (size_t)index < xsysd->static_xdev_count) ? xsysd->static_xdevs[index] : NULL;      \
 	} while (false)
 
 	SET_ROLE(head);
