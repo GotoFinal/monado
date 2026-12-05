@@ -13,6 +13,7 @@
 #include "xrt/xrt_tracking.h"
 
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_system_helpers.h"
 #include "util/u_builder_helpers.h"
 
@@ -117,10 +118,7 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	    xsysd,  // xsysd
 	    xfctx,  // xfctx
 	    &tbo);  // tbo
-	if (xret != XRT_SUCCESS) {
-		xrt_system_devices_destroy(&xsysd);
-		return xret;
-	}
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "fn", err_destroy);
 
 	/*
 	 * Assign to role(s).
@@ -142,10 +140,7 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	    tbo.left,                            // left
 	    tbo.right,                           // right
 	    tbo.gamepad);                        // gamepad
-	if (xret != XRT_SUCCESS) {
-		xrt_system_devices_destroy(&xsysd);
-		return xret;
-	}
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "b_system_devices_static_finalize", err_destroy);
 
 
 	/*
@@ -168,6 +163,11 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	    out_xso);                           // out_xso
 
 	return XRT_SUCCESS;
+
+err_destroy:
+	xrt_system_devices_destroy(&xsysd);
+
+	return xret;
 }
 
 xrt_result_t
