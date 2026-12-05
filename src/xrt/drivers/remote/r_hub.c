@@ -422,6 +422,7 @@ r_create_devices(uint16_t port,
                  float h_meters,
                  struct xrt_system_devices **out_xsysd)
 {
+	xrt_result_t xret = XRT_SUCCESS;
 	int ret;
 
 	struct r_hub *r = U_TYPED_CALLOC(struct r_hub);
@@ -466,15 +467,15 @@ r_create_devices(uint16_t port,
 	ret = os_thread_helper_init(&r->oth);
 	if (ret != 0) {
 		R_ERROR(r, "Failed to init threading!");
-		r_hub_system_devices_destroy(&r->base);
-		return XRT_ERROR_ALLOCATION;
+		xret = XRT_ERROR_ALLOCATION;
+		goto err_destroy;
 	}
 
 	ret = os_thread_helper_start(&r->oth, run_thread, r);
 	if (ret != 0) {
 		R_ERROR(r, "Failed to start thread!");
-		r_hub_system_devices_destroy(&r->base);
-		return XRT_ERROR_ALLOCATION;
+		xret = XRT_ERROR_ALLOCATION;
+		goto err_destroy;
 	}
 
 
@@ -520,6 +521,11 @@ r_create_devices(uint16_t port,
 	*out_xsysd = &r->base;
 
 	return XRT_SUCCESS;
+
+err_destroy:
+	r_hub_system_devices_destroy(&r->base);
+
+	return xret;
 }
 
 
