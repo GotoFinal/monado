@@ -114,7 +114,7 @@ struct t_builder
  *
  * @ingroup xrt_iface
  */
-void
+xrt_result_t
 t_builder_create_space_overseer_legacy(struct xrt_session_event_sink *broadcast,
                                        struct xrt_device *head,
                                        struct xrt_device *eyes,

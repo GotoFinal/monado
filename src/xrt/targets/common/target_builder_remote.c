@@ -14,6 +14,7 @@
 #include "xrt/xrt_tracking.h"
 
 #include "util/u_misc.h"
+#include "util/u_logging.h"
 #include "util/u_config_json.h"
 #include "b_space_overseer.h"
 
@@ -137,11 +138,13 @@ remote_open_system(struct xrt_builder *xb,
 	};
 	get_settings(config, &settings); // Leaves the defaults on failure.
 
-	struct b_space_overseer *uso = b_space_overseer_create(broadcast);
+	struct b_space_overseer *uso = NULL;
+	xrt_result_t xret = b_space_overseer_create(broadcast, &uso);
+	U_LOG_CHK_AND_RET(u_log_get_global_level(), xret, "b_space_overseer_create");
 	struct xrt_space_overseer *xso = (struct xrt_space_overseer *)uso;
 
-	xrt_result_t xret = r_create_devices(settings.port, settings.view_count, settings.w_pixels, settings.h_pixels,
-	                                     settings.w_meters, settings.h_meters, out_xsysd);
+	xret = r_create_devices(settings.port, settings.view_count, settings.w_pixels, settings.h_pixels,
+	                        settings.w_meters, settings.h_meters, out_xsysd);
 	if (xret != XRT_SUCCESS) {
 		xrt_space_overseer_destroy(&xso);
 		return xret;

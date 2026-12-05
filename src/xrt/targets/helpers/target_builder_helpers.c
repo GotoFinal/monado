@@ -34,7 +34,7 @@ DEBUG_GET_ONCE_FLOAT_OPTION(tracking_origin_offset_z, "XRT_TRACKING_ORIGIN_OFFSE
  *
  */
 
-void
+xrt_result_t
 t_builder_create_space_overseer_legacy(struct xrt_session_event_sink *broadcast,
                                        struct xrt_device *head,
                                        struct xrt_device *eyes,
@@ -71,7 +71,9 @@ t_builder_create_space_overseer_legacy(struct xrt_session_event_sink *broadcast,
 	 * Space overseer.
 	 */
 
-	struct b_space_overseer *uso = b_space_overseer_create(broadcast);
+	struct b_space_overseer *uso = NULL;
+	xrt_result_t xret = b_space_overseer_create(broadcast, &uso);
+	U_LOG_CHK_AND_RET(u_log_get_global_level(), xret, "b_space_overseer_create");
 
 	b_space_overseer_legacy_setup( //
 	    uso,                       // uso
@@ -84,6 +86,8 @@ t_builder_create_space_overseer_legacy(struct xrt_session_event_sink *broadcast,
 	);
 
 	*out_xso = (struct xrt_space_overseer *)uso;
+
+	return XRT_SUCCESS;
 }
 
 xrt_result_t
@@ -149,20 +153,22 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	 * Create the space overseer.
 	 */
 
+	xret = t_builder_create_space_overseer_legacy( //
+	    broadcast,                                 // broadcast
+	    tbo.head,                                  // head
+	    tbo.eyes,                                  // eyes
+	    tbo.left,                                  // left
+	    tbo.right,                                 // right
+	    tbo.gamepad,                               // gamepad
+	    xsysd->static_xdevs,                       // xdevs
+	    xsysd->static_xdev_count,                  // xdev_count
+	    false,                                     // root_is_unbounded
+	    &tbo.T_stage_local,                        // T_stage_local
+	    true,                                      // per_app_local_spaces
+	    out_xso);                                  // out_xso
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "t_builder_create_space_overseer_legacy", err_destroy);
+
 	*out_xsysd = xsysd;
-	t_builder_create_space_overseer_legacy( //
-	    broadcast,                          // broadcast
-	    tbo.head,                           // head
-	    tbo.eyes,                           // eyes
-	    tbo.left,                           // left
-	    tbo.right,                          // right
-	    tbo.gamepad,                        // gamepad
-	    xsysd->static_xdevs,                // xdevs
-	    xsysd->static_xdev_count,           // xdev_count
-	    false,                              // root_is_unbounded
-	    &tbo.T_stage_local,                 // T_stage_local
-	    true,                               // per_app_local_spaces
-	    out_xso);                           // out_xso
 
 	return XRT_SUCCESS;
 

@@ -29,7 +29,9 @@ struct Fixture
 
 	Fixture()
 	{
-		xso = (xrt_space_overseer *)b_space_overseer_create(nullptr);
+		b_space_overseer *uso = nullptr;
+		REQUIRE(b_space_overseer_create(nullptr, &uso) == XRT_SUCCESS);
+		xso = (xrt_space_overseer *)uso;
 	}
 
 	~Fixture()

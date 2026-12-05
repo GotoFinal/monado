@@ -1545,8 +1545,8 @@ destroy(struct xrt_space_overseer *xso)
  *
  */
 
-struct b_space_overseer *
-b_space_overseer_create(struct xrt_session_event_sink *broadcast)
+xrt_result_t
+b_space_overseer_create(struct xrt_session_event_sink *broadcast, struct b_space_overseer **out_uso)
 {
 	struct b_space_overseer *uso = U_TYPED_CALLOC(struct b_space_overseer);
 	uso->base.create_local_space = create_local_space;
@@ -1583,7 +1583,9 @@ b_space_overseer_create(struct xrt_session_event_sink *broadcast)
 
 	create_and_set_root_space(uso);
 
-	return uso;
+	*out_uso = uso;
+
+	return XRT_SUCCESS;
 }
 
 void
