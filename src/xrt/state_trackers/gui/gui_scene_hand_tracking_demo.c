@@ -62,8 +62,7 @@ gui_scene_hand_tracking_demo(struct gui_program *p)
 	struct xrt_fs *the_fs = depthai_fs_slam(&bsysd->xfctx, &settings);
 
 	if (the_fs == NULL) {
-		xrt_system_devices_destroy(&xsysd);
-		return;
+		goto err_destroy;
 	}
 
 	struct t_stereo_camera_calibration *calib = NULL;
@@ -88,8 +87,7 @@ gui_scene_hand_tracking_demo(struct gui_program *p)
 	    &ht_dev);                         //
 	t_stereo_camera_calibration_reference(&calib, NULL);
 	if (create_status != 0) {
-		xrt_system_devices_destroy(&xsysd);
-		return;
+		goto err_destroy;
 	}
 
 	xsysd->static_xdevs[xsysd->static_xdev_count++] = ht_dev;
@@ -107,6 +105,11 @@ gui_scene_hand_tracking_demo(struct gui_program *p)
 	p->xsysd = xsysd;
 
 	gui_scene_debug(p);
+
+	return;
+
+err_destroy:
+	xrt_system_devices_destroy(&xsysd);
 }
 
 

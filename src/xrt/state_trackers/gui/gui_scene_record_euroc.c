@@ -48,7 +48,6 @@ gui_scene_record_euroc(struct gui_program *p)
 	// Placeholder so that gui_scene_debug doesn't try to probe.
 	struct b_system_devices *bsysd = b_system_devices_allocate();
 	struct xrt_system_devices *xsysd = &bsysd->base;
-	p->xsysd = xsysd;
 
 	struct xrt_frame_context xfctx;
 	struct depthai_slam_startup_settings settings = {0};
@@ -65,9 +64,10 @@ gui_scene_record_euroc(struct gui_program *p)
 	struct xrt_fs *the_fs = depthai_fs_slam(&xfctx, &settings);
 
 	if (the_fs == NULL) {
-		xrt_system_devices_destroy(&xsysd);
-		return;
+		goto err_destroy;
 	}
+
+	p->xsysd = xsysd;
 
 
 	struct xrt_slam_sinks *slam_sinks = NULL;
@@ -90,6 +90,11 @@ gui_scene_record_euroc(struct gui_program *p)
 	xrt_fs_slam_stream_start(the_fs, &gen_lock);
 
 	gui_scene_debug(p);
+
+	return;
+
+err_destroy:
+	xrt_system_devices_destroy(&xsysd);
 }
 
 
