@@ -55,10 +55,12 @@ b_system_devices(struct xrt_system_devices *xsysd)
  * Allocates a empty @ref b_system_devices to be filled in by the caller, only
  * the destroy function is filled in.
  *
+ * @param[out] out_bsysd Pointer to receive the allocated system devices.
+ *
  * @ingroup base
  */
-struct b_system_devices *
-b_system_devices_allocate(void);
+xrt_result_t
+b_system_devices_allocate(struct b_system_devices **out_bsysd);
 
 /*!
  * Destroys all devices and clears out the frame context, doesn't free the
@@ -130,10 +132,12 @@ b_system_devices_static(struct xrt_system_devices *xsysd)
  * Allocates a empty @ref b_system_devices to be filled in by the caller, only
  * the destroy function is filled in.
  *
+ * @param[out] out_bsysds Pointer to receive the allocated system devices.
+ *
  * @ingroup base
  */
-struct b_system_devices_static *
-b_system_devices_static_allocate(void);
+xrt_result_t
+b_system_devices_static_allocate(struct b_system_devices_static **out_bsysds);
 
 /*!
  * Finalizes the static struct with the given input devices, the system devices

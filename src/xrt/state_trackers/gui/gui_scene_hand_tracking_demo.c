@@ -25,6 +25,7 @@
 #include "util/u_file.h"
 #include "util/u_sink.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_device.h"
 #include "util/u_config_json.h"
 #include "util/u_pretty_print.h"
@@ -49,7 +50,9 @@
 void
 gui_scene_hand_tracking_demo(struct gui_program *p)
 {
-	struct b_system_devices *bsysd = b_system_devices_allocate();
+	struct b_system_devices *bsysd = NULL;
+	xrt_result_t xret = b_system_devices_allocate(&bsysd);
+	U_LOG_CHK_WITH_RET(u_log_get_global_level(), xret, "b_system_devices_allocate", /*void*/);
 	struct xrt_system_devices *xsysd = &bsysd->base;
 	struct depthai_slam_startup_settings settings = {0};
 	struct xrt_device *ht_dev;

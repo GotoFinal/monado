@@ -24,6 +24,7 @@
 #include "util/u_var.h"
 #include "util/u_sink.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_pretty_print.h"
 #include "b_system_devices.h"
 
@@ -46,7 +47,9 @@ void
 gui_scene_record_euroc(struct gui_program *p)
 {
 	// Placeholder so that gui_scene_debug doesn't try to probe.
-	struct b_system_devices *bsysd = b_system_devices_allocate();
+	struct b_system_devices *bsysd = NULL;
+	xrt_result_t xret = b_system_devices_allocate(&bsysd);
+	U_LOG_CHK_WITH_RET(u_log_get_global_level(), xret, "b_system_devices_allocate", /*void*/);
 	struct xrt_system_devices *xsysd = &bsysd->base;
 
 	struct xrt_frame_context xfctx;

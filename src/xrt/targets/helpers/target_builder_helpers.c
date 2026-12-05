@@ -105,7 +105,9 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	xrt_result_t xret;
 
 	// Use the static system devices helper, no dynamic roles.
-	struct b_system_devices_static *bsysds = b_system_devices_static_allocate();
+	struct b_system_devices_static *bsysds = NULL;
+	xret = b_system_devices_static_allocate(&bsysds);
+	U_LOG_CHK_AND_RET(u_log_get_global_level(), xret, "b_system_devices_static_allocate");
 	struct xrt_tracking_origin *origin = &bsysds->base.origin;
 	struct xrt_system_devices *xsysd = &bsysds->base.base;
 	struct xrt_frame_context *xfctx = &bsysds->base.xfctx;

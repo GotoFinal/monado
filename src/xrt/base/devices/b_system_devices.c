@@ -287,8 +287,8 @@ create_io_cache(struct xrt_system_devices *xsysd, struct xrt_space_overseer *xso
  *
  */
 
-struct b_system_devices *
-b_system_devices_allocate(void)
+xrt_result_t
+b_system_devices_allocate(struct b_system_devices **out_bsysd)
 {
 	struct b_system_devices *bsysd = U_TYPED_CALLOC(struct b_system_devices);
 	bsysd->base.destroy = destroy;
@@ -297,7 +297,9 @@ b_system_devices_allocate(void)
 	bsysd->base.create_io_cache = create_io_cache;
 	u_tracking_origin_init(&bsysd->origin, XRT_TRACKING_TYPE_NONE, "System Tracking");
 
-	return bsysd;
+	*out_bsysd = bsysd;
+
+	return XRT_SUCCESS;
 }
 
 void
@@ -312,8 +314,8 @@ b_system_devices_close(struct xrt_system_devices *xsysd)
 	xrt_frame_context_destroy_nodes(&bsysd->xfctx);
 }
 
-struct b_system_devices_static *
-b_system_devices_static_allocate(void)
+xrt_result_t
+b_system_devices_static_allocate(struct b_system_devices_static **out_bsysds)
 {
 	struct b_system_devices_static *bsysds = U_TYPED_CALLOC(struct b_system_devices_static);
 
@@ -325,7 +327,9 @@ b_system_devices_static_allocate(void)
 	bsysds->base.base.feature_dec = feature_dec;
 	u_tracking_origin_init(&bsysds->base.origin, XRT_TRACKING_TYPE_NONE, "System Tracking");
 
-	return bsysds;
+	*out_bsysds = bsysds;
+
+	return XRT_SUCCESS;
 }
 
 xrt_result_t
