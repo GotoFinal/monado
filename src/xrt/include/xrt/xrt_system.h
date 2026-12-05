@@ -248,7 +248,10 @@ struct xrt_system_devices_supported
  * A collection of @ref xrt_device, and an interface for identifying the roles
  * they have been assigned.
  *
- * @see xrt_device, xrt_instance.
+ * Owned by @ref xrt_system and torn down through @ref xrt_system_context when
+ * @ref xrt_system_destroy is called.
+ *
+ * @see xrt_device, xrt_instance, xrt_system.
  */
 struct xrt_system_devices
 {
@@ -425,15 +428,6 @@ struct xrt_system_devices
 	 * @param type  Which feature is being counted.
 	 */
 	xrt_result_t (*feature_dec)(struct xrt_system_devices *xsysd, enum xrt_device_feature_type type);
-
-	/*!
-	 * Destroy all the devices that are owned by this system devices.
-	 *
-	 * Code consuming this interface should use @ref xrt_system_devices_destroy.
-	 *
-	 * @param xsysd Pointer to self
-	 */
-	void (*destroy)(struct xrt_system_devices *xsysd);
 };
 
 /*!
@@ -512,28 +506,6 @@ XRT_NONNULL_ALL static inline xrt_result_t
 xrt_system_devices_feature_dec(struct xrt_system_devices *xsysd, enum xrt_device_feature_type type)
 {
 	return xsysd->feature_dec(xsysd, type);
-}
-
-/*!
- * Destroy an xrt_system_devices and owned devices - helper function.
- *
- * @param[in,out] xsysd_ptr A pointer to the xrt_system_devices struct pointer.
- *
- * Will destroy the system devices if `*xsysd_ptr` is not NULL. Will then set
- * `*xsysd_ptr` to NULL.
- *
- * @public @memberof xrt_system_devices
- */
-XRT_NONNULL_ALL static inline void
-xrt_system_devices_destroy(struct xrt_system_devices **xsysd_ptr)
-{
-	struct xrt_system_devices *xsysd = *xsysd_ptr;
-	if (xsysd == NULL) {
-		return;
-	}
-
-	*xsysd_ptr = NULL;
-	xsysd->destroy(xsysd);
 }
 
 

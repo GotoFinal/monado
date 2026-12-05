@@ -1098,7 +1098,8 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
 }
 
 xrt_result_t
-comp_main_create_system_compositor(struct xrt_device *xdev,
+comp_main_create_system_compositor(struct xrt_system_context *xsctx,
+                                   struct xrt_device *xdev,
                                    const struct comp_target_factory *ctf,
                                    struct u_pacing_app_factory *upaf,
                                    struct xrt_system_compositor **out_xsysc)
@@ -1330,8 +1331,14 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 		}
 	}
 
-	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
-	                                           !c->deferred_surface, out_xsysc);
+	xret = comp_multi_create_system_compositor( //
+	    xsctx,                                  //
+	    &c->base.base,                          //
+	    upaf,                                   //
+	    compositor_get_view_config,             //
+	    sys_info,                               //
+	    !c->deferred_surface,                   //
+	    out_xsysc);                             //
 	if (xret == XRT_SUCCESS) {
 		return xret;
 	}

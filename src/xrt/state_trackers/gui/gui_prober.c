@@ -103,8 +103,8 @@ gui_prober_teardown(struct gui_program *p)
 {
 	XRT_TRACE_MARKER();
 
-	xrt_space_overseer_destroy(&p->xso);
-	xrt_system_devices_destroy(&p->xsysd);
+	p->xso = NULL;
+	p->xsysd = NULL;
 	xrt_system_destroy(&p->xsys);
 
 	xrt_instance_destroy(&p->instance);

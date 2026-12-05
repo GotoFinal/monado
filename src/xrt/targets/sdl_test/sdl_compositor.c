@@ -18,6 +18,7 @@
 #include "util/u_misc.h"
 #include "util/u_time.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_verify.h"
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
@@ -554,14 +555,7 @@ sdl_compositor_get_view_config(struct xrt_compositor_native *xcn,
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
 
-
-/*
- *
- * 'Exported' functions.
- *
- */
-
-void
+static bool
 sdl_compositor_init(struct sdl_program *sp)
 {
 	struct xrt_device *xdev = &sp->xdev_base;
@@ -607,19 +601,50 @@ sdl_compositor_init(struct sdl_program *sp)
 		c->base.base.base.destroy(&c->base.base.base);
 
 		assert(false);
+		return false;
 	}
 
 	SC_DEBUG(c, "Done %p", (void *)c);
+
+	return true;
 }
 
+
+/*
+ *
+ * 'Exported' functions.
+ *
+ */
+
 xrt_result_t
-sdl_compositor_create_system(struct sdl_program *sp, struct xrt_system_compositor **out_xsysc)
+sdl_compositor_create_system(struct sdl_program *sp,
+                             struct xrt_system_context *xsctx,
+                             struct xrt_system_compositor **out_xsysc)
 {
+	if (!sdl_compositor_init(sp)) {
+		return XRT_ERROR_VULKAN;
+	}
+
 	// Standard app pacer.
 	struct u_pacing_app_factory *upaf = NULL;
 	XRT_MAYBE_UNUSED xrt_result_t xret = u_pa_factory_create(&upaf);
 	assert(xret == XRT_SUCCESS && upaf != NULL);
 
-	return comp_multi_create_system_compositor(&sp->c.base.base, upaf, sdl_compositor_get_view_config,
-	                                           &sp->c.sys_info, false, out_xsysc);
+	xret = comp_multi_create_system_compositor( //
+	    xsctx,                                  //
+	    &sp->c.base.base,                       //
+	    upaf,                                   //
+	    sdl_compositor_get_view_config,         //
+	    &sp->c.sys_info,                        //
+	    false,                                  //
+	    out_xsysc);                             //
+	U_LOG_CHK_WITH_GOTO(sp->log_level, xret, "comp_multi_create_system_compositor", err_destroy);
+
+	return XRT_SUCCESS;
+
+err_destroy:
+	u_paf_destroy(&upaf);
+	sp->c.base.base.base.destroy(&sp->c.base.base.base);
+
+	return xret;
 }

@@ -30,6 +30,7 @@
 #include "util/u_config_json.h"
 #include "util/u_pretty_print.h"
 
+#include "b_system.h"
 #include "b_system_devices.h"
 
 #include "gui_common.h"
@@ -50,9 +51,12 @@
 void
 gui_scene_hand_tracking_demo(struct gui_program *p)
 {
+	struct b_system *bsys = b_system_create();
+	assert(bsys != NULL); // Should never fail.
+
 	struct b_system_devices *bsysd = NULL;
-	xrt_result_t xret = b_system_devices_allocate(&bsysd);
-	U_LOG_CHK_WITH_RET(u_log_get_global_level(), xret, "b_system_devices_allocate", /*void*/);
+	xrt_result_t xret = b_system_devices_allocate(&bsys->ctx.base, &bsysd);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "b_system_devices_allocate", err_destroy);
 	struct xrt_system_devices *xsysd = &bsysd->base;
 	struct depthai_slam_startup_settings settings = {0};
 	struct xrt_device *ht_dev;
@@ -105,6 +109,7 @@ gui_scene_hand_tracking_demo(struct gui_program *p)
 
 	xrt_fs_slam_stream_start(the_fs, &gen_lock);
 
+	p->xsys = &bsys->base;
 	p->xsysd = xsysd;
 
 	gui_scene_debug(p);
@@ -112,7 +117,7 @@ gui_scene_hand_tracking_demo(struct gui_program *p)
 	return;
 
 err_destroy:
-	xrt_system_devices_destroy(&xsysd);
+	b_system_destroy(&bsys);
 }
 
 

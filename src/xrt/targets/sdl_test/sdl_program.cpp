@@ -11,6 +11,8 @@
 
 #include "util/u_misc.h"
 
+#include "b_system.h"
+
 #include "sdl_internal.hpp"
 
 #include <cstdio>
@@ -94,7 +96,6 @@ sdl_program_plus_create()
 	sdl_system_init(&spp);
 	sdl_device_init(&spp);
 	sdl_system_devices_init(&spp);
-	sdl_compositor_init(&spp); // Needs the window.
 
 	return &spp;
 }
@@ -174,6 +175,11 @@ sdl_program_plus_render(struct sdl_program_plus *spp_ptr)
 extern "C" void
 sdl_program_plus_destroy(struct sdl_program_plus *spp)
 {
+	if (spp->bsys != NULL) {
+		b_system_destroy(&spp->bsys);
+		spp->xso = NULL;
+	}
+
 	os_mutex_destroy(&spp->current_mutex);
 
 	delete spp;

@@ -177,10 +177,9 @@ teardown_all(struct ipc_server *s)
 	// Client threads reference the resources destroyed below; wait them out first.
 	ipc_server_stop_and_join_client_threads(s);
 
-	xrt_syscomp_destroy(&s->xsysc);
-
-	xrt_space_overseer_destroy(&s->xso);
-	xrt_system_devices_destroy(&s->xsysd);
+	s->xsysc = NULL;
+	s->xso = NULL;
+	s->xsysd = NULL;
 	xrt_system_destroy(&s->xsys);
 
 	xrt_instance_destroy(&s->xinst);

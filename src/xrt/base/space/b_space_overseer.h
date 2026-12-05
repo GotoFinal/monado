@@ -19,6 +19,7 @@ extern "C" {
 
 struct b_space_overseer;
 struct xrt_session_event_sink;
+struct xrt_system_context;
 
 
 /*
@@ -30,12 +31,15 @@ struct xrt_session_event_sink;
 /*!
  * Create a default implementation of a space overseer.
  *
+ * @param[in]  xsctx     System context for registering this space overseer.
  * @param[in]  broadcast Event sink that broadcasts events to all sessions.
  * @param[out] out_uso   Pointer to receive the created space overseer.
  * @ingroup base
  */
 xrt_result_t
-b_space_overseer_create(struct xrt_session_event_sink *broadcast, struct b_space_overseer **out_uso);
+b_space_overseer_create(struct xrt_system_context *xsctx,
+                        struct xrt_session_event_sink *broadcast,
+                        struct b_space_overseer **out_uso);
 
 /*!
  * Sets up the space overseer and all semantic spaces in a way that works with

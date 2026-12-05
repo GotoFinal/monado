@@ -73,15 +73,23 @@ sdl_system_devices_create_io_cache(struct xrt_system_devices *xsysd,
 }
 
 static void
-sdl_system_devices_destroy(struct xrt_system_devices *xsysd)
+sdl_system_devices_node_break_apart(struct xrt_system_node *node)
 {
-	struct sdl_program *sp = from_xsysd(xsysd);
+	// NO-OP: Static SDL device has no threads or cross-component references to stop.
+	(void)node;
+}
+
+static void
+sdl_system_devices_node_destroy(struct xrt_system_node *node)
+{
+	struct sdl_program *sp = container_of(node, struct sdl_program, xsysd_node);
+	struct xrt_system_devices *xsysd = &sp->xsysd_base;
 
 	for (size_t i = 0; i < xsysd->static_xdev_count; i++) {
 		xrt_device_destroy(&xsysd->static_xdevs[i]);
 	}
 
-	(void)sp; // We are apart of sdl_program, do not free.
+	// We are part of sdl_program, do not free.
 }
 
 
@@ -113,26 +121,37 @@ sdl_instance_create_system(struct xrt_instance *xinst,
 	assert(out_xsysc == NULL || *out_xsysc == NULL);
 
 	struct sdl_program *sp = from_xinst(xinst);
-
-	b_system_fill_properties(sp->bsys, sp->xsysd_base.static_roles.head->str);
-	*out_xsys = &sp->bsys->base;
-	*out_xsysd = &sp->xsysd_base;
-	*out_xso = sp->xso;
-
-	// Early out if we only want devices.
-	if (out_xsysc == NULL) {
-		return XRT_SUCCESS;
-	}
+	assert(sp->bsys != NULL); // Only one system can be created.
 
 	struct xrt_system_compositor *xsysc = NULL;
-	sdl_compositor_create_system(sp, &xsysc);
+	xrt_result_t xret = XRT_SUCCESS;
+	if (out_xsysc != NULL) {
+		xret = sdl_compositor_create_system(sp, &sp->bsys->ctx.base, &xsysc);
+		U_LOG_CHK_WITH_GOTO(sp->log_level, xret, "sdl_compositor_create_system", err_destroy);
+	}
 
-	// Tell the system about the system compositor.
-	b_system_set_system_compositor(sp->bsys, xsysc);
+	struct b_system *bsys = sp->bsys;
+	sp->bsys = NULL;
 
-	*out_xsysc = xsysc;
+	b_system_fill_properties(bsys, sp->xsysd_base.static_roles.head->str);
+	if (xsysc != NULL) {
+		// Tell the system about the system compositor.
+		b_system_set_system_compositor(bsys, xsysc);
+		*out_xsysc = xsysc;
+	}
+
+	*out_xsys = &bsys->base;
+	*out_xsysd = &sp->xsysd_base;
+	*out_xso = sp->xso;
+	sp->xso = NULL;
 
 	return XRT_SUCCESS;
+
+err_destroy:
+	b_system_destroy(&sp->bsys);
+	sp->xso = NULL;
+
+	return xret;
 }
 
 static void
@@ -163,8 +182,7 @@ sdl_system_init(struct sdl_program *sp)
 void
 sdl_system_devices_init(struct sdl_program *sp)
 {
-	u_system_devices_populate_function_pointers(&sp->xsysd_base, sdl_system_devices_get_roles,
-	                                            sdl_system_devices_destroy);
+	u_system_devices_populate_function_pointers(&sp->xsysd_base, sdl_system_devices_get_roles);
 	sp->xsysd_base.create_body_tracker = sdl_system_devices_create_body_tracker;
 	sp->xsysd_base.create_hand_tracker = sdl_system_devices_create_hand_tracker;
 	sp->xsysd_base.create_io_cache = sdl_system_devices_create_io_cache;
@@ -183,11 +201,16 @@ sdl_system_devices_init(struct sdl_program *sp)
 
 	u_system_devices_supported_from_static_roles(&sp->xsysd_base, &sp->xsysd_base.supported);
 
+	sp->xsysd_node.break_apart = sdl_system_devices_node_break_apart;
+	sp->xsysd_node.destroy = sdl_system_devices_node_destroy;
+	XRT_MAYBE_UNUSED xrt_result_t xret = xrt_system_context_node_add(&sp->bsys->ctx.base, &sp->xsysd_node);
+	assert(xret == XRT_SUCCESS);
+
 	struct xrt_pose T_stage_local = XRT_POSE_IDENTITY;
 	T_stage_local.position.y = 1.6;
 
-	XRT_MAYBE_UNUSED xrt_result_t xret = XRT_SUCCESS;
 	xret = t_builder_create_space_overseer_legacy( //
+	    &sp->bsys->ctx.base,                       // xsctx
 	    &sp->bsys->broadcast,                      // broadcast
 	    head,                                      // head
 	    NULL,                                      // eyes

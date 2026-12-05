@@ -29,6 +29,7 @@ extern "C" {
 #endif
 
 
+struct xrt_system_context;
 struct xrt_system_devices;
 struct xrt_space_overseer;
 struct xrt_session_event_sink;
@@ -165,7 +166,8 @@ struct r_remote_connection
  * @ingroup drv_remote
  */
 xrt_result_t
-r_create_devices(uint16_t port,
+r_create_devices(struct xrt_system_context *xsctx,
+                 uint16_t port,
                  uint32_t view_count,
                  uint32_t w_pixels,
                  uint32_t h_pixels,

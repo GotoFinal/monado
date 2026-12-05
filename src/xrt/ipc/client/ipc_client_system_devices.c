@@ -151,9 +151,17 @@ ipc_client_system_devices_create_io_cache(struct xrt_system_devices *xsysd,
 
 
 static void
-ipc_client_system_devices_destroy(struct xrt_system_devices *xsysd)
+ipc_client_system_devices_node_break_apart(struct xrt_system_node *node)
 {
-	struct ipc_client_system_devices *usysd = ipc_system_devices(xsysd);
+	// NO-OP: Client system devices are proxies over IPC with no background threads.
+	(void)node;
+}
+
+static void
+ipc_client_system_devices_node_destroy(struct xrt_system_node *node)
+{
+	struct b_system_devices *bsysd = container_of(node, struct b_system_devices, node);
+	struct ipc_client_system_devices *usysd = ipc_system_devices(&bsysd->base);
 
 	// Finalize the tracking origin manager (which cleans up all cached tracking origins)
 	ipc_client_tracking_origin_manager_fini(&usysd->tracking_origin_manager);
@@ -171,17 +179,20 @@ ipc_client_system_devices_destroy(struct xrt_system_devices *xsysd)
  */
 
 xrt_result_t
-ipc_client_system_devices_create(struct ipc_connection *ipc_c, struct ipc_client_system_devices **out_icsd)
+ipc_client_system_devices_create(struct ipc_connection *ipc_c,
+                                 struct xrt_system_context *xsctx,
+                                 struct ipc_client_system_devices **out_icsd)
 {
 	struct ipc_client_system_devices *icsd = U_TYPED_CALLOC(struct ipc_client_system_devices);
 
-	u_system_devices_populate_function_pointers(&icsd->base.base, ipc_client_system_devices_get_roles,
-	                                            ipc_client_system_devices_destroy);
+	u_system_devices_populate_function_pointers(&icsd->base.base, ipc_client_system_devices_get_roles);
 	icsd->base.base.create_body_tracker = ipc_client_system_devices_create_body_tracker;
 	icsd->base.base.create_hand_tracker = ipc_client_system_devices_create_hand_tracker;
 	icsd->base.base.create_io_cache = ipc_client_system_devices_create_io_cache;
 	icsd->base.base.feature_inc = ipc_client_system_devices_feature_inc;
 	icsd->base.base.feature_dec = ipc_client_system_devices_feature_dec;
+	icsd->base.node.break_apart = ipc_client_system_devices_node_break_apart;
+	icsd->base.node.destroy = ipc_client_system_devices_node_destroy;
 
 	icsd->ipc_c = ipc_c;
 
@@ -189,10 +200,15 @@ ipc_client_system_devices_create(struct ipc_connection *ipc_c, struct ipc_client
 	xrt_result_t xret = ipc_client_tracking_origin_manager_init(&icsd->tracking_origin_manager, ipc_c);
 	IPC_CHK_WITH_GOTO(ipc_c, xret, "ipc_client_tracking_origin_manager_init", err_free);
 
+	xret = xrt_system_context_node_add(xsctx, &icsd->base.node);
+	IPC_CHK_WITH_GOTO(ipc_c, xret, "xrt_system_context_node_add", err_fini);
+
 	*out_icsd = icsd;
 
 	return XRT_SUCCESS;
 
+err_fini:
+	ipc_client_tracking_origin_manager_fini(&icsd->tracking_origin_manager);
 err_free:
 	free(icsd);
 

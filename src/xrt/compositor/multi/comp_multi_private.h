@@ -1,4 +1,5 @@
 // Copyright 2021, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -13,6 +14,7 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_limits.h"
 #include "xrt/xrt_compositor.h"
+#include "xrt/xrt_system_context.h"
 
 #include "os/os_time.h"
 #include "os/os_threading.h"
@@ -325,6 +327,9 @@ struct multi_system_compositor
 {
 	//! Base interface.
 	struct xrt_system_compositor base;
+
+	//! System node for coordinated teardown.
+	struct xrt_system_node node;
 
 	comp_multi_view_config_callback_func_t get_view_config_callback;
 

@@ -147,8 +147,8 @@ cli_cmd_test(int argc, const char **argv)
 	// End of program
 	printf(" :: All ok, shutting down.\n");
 
-	xrt_space_overseer_destroy(&xso);
-	xrt_system_devices_destroy(&xsysd);
+	xso = NULL;
+	xsysd = NULL;
 	xrt_system_destroy(&xsys);
 
 	// Finally done

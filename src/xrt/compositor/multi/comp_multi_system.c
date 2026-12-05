@@ -1,5 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -23,6 +23,7 @@
 #include "util/u_time.h"
 #include "util/u_wait.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_trace_marker.h"
 #include "util/u_distortion_mesh.h"
 #include "util/u_thread_priority.h"
@@ -803,11 +804,20 @@ system_compositor_get_view_config(struct xrt_system_compositor *xsc,
 }
 
 static void
-system_compositor_destroy(struct xrt_system_compositor *xsc)
+system_compositor_node_break_apart(struct xrt_system_node *node)
 {
-	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+	struct multi_system_compositor *msc = container_of(node, struct multi_system_compositor, node);
 
-	// Destroy the render thread first, destroy also stops the thread.
+	// Stop the render thread while sibling nodes remain alive.
+	os_thread_helper_stop_and_wait(&msc->oth);
+}
+
+static void
+system_compositor_node_destroy(struct xrt_system_node *node)
+{
+	struct multi_system_compositor *msc = container_of(node, struct multi_system_compositor, node);
+
+	// Destroy the render thread helper (already stopped in break_apart).
 	os_thread_helper_destroy(&msc->oth);
 
 	u_paf_destroy(&msc->upaf);
@@ -846,7 +856,8 @@ multi_system_compositor_update_session_status(struct multi_system_compositor *ms
 }
 
 xrt_result_t
-comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
+                                    struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,
@@ -856,7 +867,8 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	struct multi_system_compositor *msc = U_TYPED_CALLOC(struct multi_system_compositor);
 	msc->base.create_native_compositor = system_compositor_create_native_compositor;
 	msc->base.get_view_config = system_compositor_get_view_config;
-	msc->base.destroy = system_compositor_destroy;
+	msc->node.break_apart = system_compositor_node_break_apart;
+	msc->node.destroy = system_compositor_node_destroy;
 	msc->xmcc.set_state = system_compositor_set_state;
 	msc->xmcc.set_z_order = system_compositor_set_z_order;
 	msc->xmcc.set_base_chroma_key_params = system_compositor_set_base_chroma_key_params;
@@ -881,14 +893,28 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	msc->last_timings.predicted_display_period_ns = U_TIME_1MS_IN_NS * 16; // Just a wild guess.
 	msc->last_timings.diff_ns = U_TIME_1MS_IN_NS * 5;                      // Make sure it's not zero at least.
 
+	xrt_result_t xret = XRT_SUCCESS;
+
 	int ret = os_thread_helper_init(&msc->oth);
 	if (ret < 0) {
-		return XRT_ERROR_THREADING_INIT_FAILURE;
+		xret = XRT_ERROR_THREADING_INIT_FAILURE;
+		goto err_mutex;
 	}
+
+	xret = xrt_system_context_node_add(xsctx, &msc->node);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "xrt_system_context_node_add", err_oth);
 
 	os_thread_helper_start(&msc->oth, thread_func, msc);
 
 	*out_xsysc = &msc->base;
 
 	return XRT_SUCCESS;
+
+err_oth:
+	os_thread_helper_destroy(&msc->oth);
+err_mutex:
+	os_mutex_destroy(&msc->list_and_timing_lock);
+	free(msc);
+
+	return xret;
 }

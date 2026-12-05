@@ -26,6 +26,7 @@
 #include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "util/u_pretty_print.h"
+#include "b_system.h"
 #include "b_system_devices.h"
 
 #include "gui_common.h"
@@ -47,9 +48,12 @@ void
 gui_scene_record_euroc(struct gui_program *p)
 {
 	// Placeholder so that gui_scene_debug doesn't try to probe.
+	struct b_system *bsys = b_system_create();
+	assert(bsys != NULL); // Should never fail.
+
 	struct b_system_devices *bsysd = NULL;
-	xrt_result_t xret = b_system_devices_allocate(&bsysd);
-	U_LOG_CHK_WITH_RET(u_log_get_global_level(), xret, "b_system_devices_allocate", /*void*/);
+	xrt_result_t xret = b_system_devices_allocate(&bsys->ctx.base, &bsysd);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "b_system_devices_allocate", err_destroy);
 	struct xrt_system_devices *xsysd = &bsysd->base;
 
 	struct xrt_frame_context xfctx;
@@ -70,6 +74,7 @@ gui_scene_record_euroc(struct gui_program *p)
 		goto err_destroy;
 	}
 
+	p->xsys = &bsys->base;
 	p->xsysd = xsysd;
 
 
@@ -97,7 +102,7 @@ gui_scene_record_euroc(struct gui_program *p)
 	return;
 
 err_destroy:
-	xrt_system_devices_destroy(&xsysd);
+	b_system_destroy(&bsys);
 }
 
 

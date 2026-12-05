@@ -90,7 +90,10 @@ xrt_space_reference(struct xrt_space **dst, struct xrt_space *src)
  * should that be needed. Since any potential graph isn't exposed there is no
  * need to synchronise it across the app process and the service process.
  *
- * @see @ref design-spaces
+ * Owned by @ref xrt_system and torn down through @ref xrt_system_context when
+ * @ref xrt_system_destroy is called.
+ *
+ * @see @ref design-spaces, xrt_system
  * @ingroup xrt_iface
  */
 struct xrt_space_overseer
@@ -431,20 +434,6 @@ struct xrt_space_overseer
 	 *         the XRT_TRACKING_TYPE_ATTACHABLE tracking origin type.
 	 */
 	xrt_result_t (*attach_device)(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xrt_space *space);
-
-
-	/*
-	 *
-	 * Destroy function always comes last.
-	 *
-	 */
-
-	/*!
-	 * Destroy function.
-	 *
-	 * @param xso The space overseer.
-	 */
-	void (*destroy)(struct xrt_space_overseer *xs);
 };
 
 /*!
@@ -714,25 +703,6 @@ XRT_NONNULL_ALL static inline xrt_result_t
 xrt_space_overseer_attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xrt_space *space)
 {
 	return xso->attach_device(xso, xdev, space);
-}
-
-/*!
- * Helper for calling through the function pointer: does a null check and sets
- * xc_ptr to null if freed.
- *
- * @see xrt_space_overseer::destroy
- * @public @memberof xrt_space_overseer
- */
-static inline void
-xrt_space_overseer_destroy(struct xrt_space_overseer **xso_ptr)
-{
-	struct xrt_space_overseer *xso = *xso_ptr;
-	if (xso == NULL) {
-		return;
-	}
-
-	xso->destroy(xso);
-	*xso_ptr = NULL;
 }
 
 

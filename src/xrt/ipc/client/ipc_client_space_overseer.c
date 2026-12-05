@@ -10,6 +10,7 @@
 
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_space.h"
+#include "xrt/xrt_system_context.h"
 
 #include "shared/ipc_message_channel.h"
 
@@ -32,6 +33,8 @@ struct ipc_client_space
 struct ipc_client_space_overseer
 {
 	struct xrt_space_overseer base;
+
+	struct xrt_system_node node;
 
 	struct ipc_connection *ipc_c;
 
@@ -347,9 +350,16 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 }
 
 static void
-destroy(struct xrt_space_overseer *xso)
+node_break_apart(struct xrt_system_node *node)
 {
-	struct ipc_client_space_overseer *icspo = ipc_client_space_overseer(xso);
+	// NO-OP: Client space overseer is an IPC proxy with no background threads.
+	(void)node;
+}
+
+static void
+node_destroy(struct xrt_system_node *node)
+{
+	struct ipc_client_space_overseer *icspo = container_of(node, struct ipc_client_space_overseer, node);
 
 	xrt_space_reference(&icspo->base.semantic.root, NULL);
 	xrt_space_reference(&icspo->base.semantic.view, NULL);
@@ -369,7 +379,7 @@ destroy(struct xrt_space_overseer *xso)
  */
 
 struct xrt_space_overseer *
-ipc_client_space_overseer_create(struct ipc_connection *ipc_c)
+ipc_client_space_overseer_create(struct ipc_connection *ipc_c, struct xrt_system_context *xsctx)
 {
 	uint32_t root_id = UINT32_MAX;
 	uint32_t view_id = UINT32_MAX;
@@ -407,7 +417,8 @@ ipc_client_space_overseer_create(struct ipc_connection *ipc_c)
 	icspo->base.add_device = add_device;
 	icspo->base.remove_device = remove_device;
 	icspo->base.attach_device = attach_device;
-	icspo->base.destroy = destroy;
+	icspo->node.break_apart = node_break_apart;
+	icspo->node.destroy = node_destroy;
 	icspo->ipc_c = ipc_c;
 
 #define CREATE(NAME)                                                                                                   \
@@ -427,7 +438,15 @@ ipc_client_space_overseer_create(struct ipc_connection *ipc_c)
 
 #undef CREATE
 
+	xret = xrt_system_context_node_add(xsctx, &icspo->node);
+	IPC_CHK_WITH_GOTO(ipc_c, xret, "xrt_system_context_node_add", err_destroy);
+
 	return &icspo->base;
+
+err_destroy:
+	node_destroy(&icspo->node);
+
+	return NULL;
 }
 
 uint32_t

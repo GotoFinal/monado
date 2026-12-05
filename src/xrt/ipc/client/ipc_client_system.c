@@ -1,5 +1,5 @@
 // Copyright 2020-2023, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -11,6 +11,8 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_session.h"
+
+#include "b_system_context.h"
 
 #include "ipc_client_generated.h"
 
@@ -25,6 +27,8 @@
 struct ipc_client_system
 {
 	struct xrt_system base;
+
+	struct b_system_context ctx;
 
 	struct ipc_connection *ipc_c;
 
@@ -122,6 +126,8 @@ ipc_client_system_destroy(struct xrt_system *xsys)
 {
 	struct ipc_client_system *icsys = ipc_system(xsys);
 
+	b_system_context_fini(&icsys->ctx);
+
 	free(icsys);
 }
 
@@ -133,21 +139,38 @@ ipc_client_system_destroy(struct xrt_system *xsys)
  */
 
 struct xrt_system *
-ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_compositor *xsysc)
+ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_context **out_xsctx)
 {
 	struct ipc_client_system *icsys = U_TYPED_CALLOC(struct ipc_client_system);
 
-	xrt_result_t xret = ipc_call_system_get_properties(ipc_c, &icsys->base.properties);
-	IPC_CHK_ONLY_PRINT(ipc_c, xret, "ipc_call_system_get_properties");
-	if (xret != XRT_SUCCESS) {
-		free(icsys);
-		return NULL;
+	if (!b_system_context_init(&icsys->ctx)) {
+		goto err_free;
 	}
+
+	xrt_result_t xret = ipc_call_system_get_properties(ipc_c, &icsys->base.properties);
+	IPC_CHK_WITH_GOTO(ipc_c, xret, "ipc_call_system_get_properties", err_fini);
 
 	icsys->base.create_session = ipc_client_system_create_session;
 	icsys->base.destroy = ipc_client_system_destroy;
 	icsys->ipc_c = ipc_c;
-	icsys->xsysc = xsysc;
+
+	*out_xsctx = &icsys->ctx.base;
 
 	return &icsys->base;
+
+err_fini:
+	b_system_context_fini(&icsys->ctx);
+err_free:
+	free(icsys);
+
+	return NULL;
+}
+
+void
+ipc_client_system_set_system_compositor(struct xrt_system *xsys, struct xrt_system_compositor *xsysc)
+{
+	struct ipc_client_system *icsys = ipc_system(xsys);
+	assert(icsys->xsysc == NULL);
+
+	icsys->xsysc = xsysc;
 }

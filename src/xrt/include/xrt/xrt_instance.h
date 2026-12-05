@@ -137,17 +137,23 @@ struct xrt_instance
 	xrt_result_t (*is_system_available)(struct xrt_instance *xinst, bool *out_available);
 
 	/*!
-	 * Creates all of the system resources like the devices and system
-	 * compositor. The system compositor is optional.
+	 * Creates all of the system resources like the devices, space overseer,
+	 * and system compositor. The system compositor is optional.
+	 *
+	 * The returned @p out_xsys owns the system and all sibling outputs:
+	 * @p out_xsysd, @p out_xso, and @p out_xsysc are borrowed pointers that
+	 * remain valid until @p out_xsys is destroyed via
+	 * @ref xrt_system_destroy.
 	 *
 	 * Should only be called once.
 	 *
 	 * @note Code consuming this interface should use xrt_instance_create_system()
 	 *
-	 * @param      xinst     Pointer to self
-	 * @param[out] out_xsys  Return of system, required.
-	 * @param[out] out_xsysd Return of devices, required.
-	 * @param[out] out_xsysc Return of system compositor, optional.
+	 * @param      xinst     Pointer to self.
+	 * @param[out] out_xsys  Return of system, required; owns all other outputs.
+	 * @param[out] out_xsysd Return of devices, required (borrowed from @p out_xsys).
+	 * @param[out] out_xso   Return of space overseer, required (borrowed from @p out_xsys).
+	 * @param[out] out_xsysc Return of system compositor, optional (borrowed from @p out_xsys).
 	 *
 	 * @see xrt_prober::probe, xrt_prober::select, xrt_gfx_provider_create_native
 	 */

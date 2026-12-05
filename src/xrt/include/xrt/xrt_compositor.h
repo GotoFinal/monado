@@ -2449,6 +2449,9 @@ struct xrt_multi_compositor_control
  *   creates normal, native compositors, that do not wrap or feed into any other compositor.
  *
  * This is a long lived object: it has the same life time as an XrSystemID.
+ * Owned by @ref xrt_system and torn down through @ref xrt_system_context when
+ * @ref xrt_system_destroy is called. All child compositors must be destroyed
+ * before tearing down the @ref xrt_system.
  */
 struct xrt_system_compositor
 {
@@ -2486,13 +2489,6 @@ struct xrt_system_compositor
 	xrt_result_t (*get_view_config)(struct xrt_system_compositor *xsc,
 	                                enum xrt_view_type view_type,
 	                                struct xrt_view_config *out_view_config);
-
-	/*!
-	 * Teardown the system compositor.
-	 *
-	 * The state tracker must make sure that no compositors are alive.
-	 */
-	void (*destroy)(struct xrt_system_compositor *xsc);
 };
 
 /*!
@@ -2672,26 +2668,6 @@ xrt_syscomp_get_view_config(struct xrt_system_compositor *xsc,
                             struct xrt_view_config *out_view_config)
 {
 	return xsc->get_view_config(xsc, view_type, out_view_config);
-}
-
-/*!
- * @copydoc xrt_system_compositor::destroy
- *
- * Helper for calling through the function pointer: does a null check and sets
- * xcn_ptr to null if freed.
- *
- * @public @memberof xrt_system_compositor
- */
-XRT_NONNULL_ALL static inline void
-xrt_syscomp_destroy(struct xrt_system_compositor **xsc_ptr)
-{
-	struct xrt_system_compositor *xsc = *xsc_ptr;
-	if (xsc == NULL) {
-		return;
-	}
-
-	xsc->destroy(xsc);
-	*xsc_ptr = NULL;
 }
 
 

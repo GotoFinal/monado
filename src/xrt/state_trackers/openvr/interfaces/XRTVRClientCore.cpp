@@ -1,4 +1,5 @@
 // Copyright 2026, Beyley Cardellio
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -162,21 +163,13 @@ XRTVRClientCore_003::Cleanup()
 		xrt_session_destroy(&this->xs);
 	}
 
-	if (this->xsysc) {
-		xrt_syscomp_destroy(&this->xsysc);
-	}
-
-	if (this->xso) {
-		xrt_space_overseer_destroy(&this->xso);
-	}
-
-	if (this->xsysd) {
-		xrt_system_devices_destroy(&this->xsysd);
-	}
-
 	if (this->xasys) {
 		xrt_app_system_destroy(&this->xasys);
 	}
+
+	this->xsysc = nullptr;
+	this->xso = nullptr;
+	this->xsysd = nullptr;
 
 	if (this->xsys) {
 		xrt_system_destroy(&this->xsys);

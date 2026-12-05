@@ -1,4 +1,5 @@
 // Copyright 2026, Beyley Cardellio
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -25,17 +26,9 @@ extern "C" {
 typedef xrt_result_t (*u_system_devices_get_roles_function_t)(struct xrt_system_devices *xsysd,
                                                               struct xrt_system_roles *out_roles);
 
-/*!
- * Function pointer type for the system devices' destroy function.
- *
- * @ingroup aux_util
- */
-typedef void (*u_system_devices_destroy_function_t)(struct xrt_system_devices *xsysd);
-
 void
 u_system_devices_populate_function_pointers(struct xrt_system_devices *xsysd,
-                                            u_system_devices_get_roles_function_t get_roles_fn,
-                                            u_system_devices_destroy_function_t destroy_fn);
+                                            u_system_devices_get_roles_function_t get_roles_fn);
 
 
 #ifdef __cplusplus

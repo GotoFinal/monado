@@ -11,6 +11,7 @@
 #include "util/u_var.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_system_devices.h"
 #include "util/u_system_helpers.h"
 #include "util/u_tracking_origin.h"
@@ -373,14 +374,22 @@ r_hub_system_devices_get_roles(struct xrt_system_devices *xsysd, struct xrt_syst
 }
 
 static void
-r_hub_system_devices_destroy(struct xrt_system_devices *xsysd)
+r_hub_node_break_apart(struct xrt_system_node *node)
 {
-	struct r_hub *r = (struct r_hub *)xsysd;
+	struct r_hub *r = container_of(node, struct r_hub, node);
+
+	R_DEBUG(r, "Breaking apart");
+
+	// Stop the thread first while sibling nodes remain alive.
+	os_thread_helper_stop_and_wait(&r->oth);
+}
+
+static void
+r_hub_node_destroy(struct xrt_system_node *node)
+{
+	struct r_hub *r = container_of(node, struct r_hub, node);
 
 	R_DEBUG(r, "Destroying");
-
-	// Stop the thread first.
-	os_thread_helper_stop_and_wait(&r->oth);
 
 	// Destroy all of the devices now.
 	for (uint32_t i = 0; i < ARRAY_SIZE(r->base.static_xdevs); i++) {
@@ -398,6 +407,9 @@ r_hub_system_devices_destroy(struct xrt_system_devices *xsysd)
 		r->rc.fd = -1;
 	}
 
+	os_thread_helper_destroy(&r->oth);
+	u_var_remove_root(r);
+
 	free(r);
 
 #if defined(XRT_OS_WINDOWS)
@@ -414,7 +426,8 @@ r_hub_system_devices_destroy(struct xrt_system_devices *xsysd)
  */
 
 xrt_result_t
-r_create_devices(uint16_t port,
+r_create_devices(struct xrt_system_context *xsctx,
+                 uint16_t port,
                  uint32_t view_count,
                  uint32_t w_pixels,
                  uint32_t h_pixels,
@@ -426,9 +439,10 @@ r_create_devices(uint16_t port,
 	int ret;
 
 	struct r_hub *r = U_TYPED_CALLOC(struct r_hub);
+	r->node.break_apart = r_hub_node_break_apart;
+	r->node.destroy = r_hub_node_destroy;
 
-	u_system_devices_populate_function_pointers(&r->base, r_hub_system_devices_get_roles,
-	                                            r_hub_system_devices_destroy);
+	u_system_devices_populate_function_pointers(&r->base, r_hub_system_devices_get_roles);
 	r->base.create_body_tracker = b_body_tracker_create;
 	r->base.create_hand_tracker = b_hand_tracker_create;
 	r->base.create_io_cache = b_io_cache_create;
@@ -468,14 +482,7 @@ r_create_devices(uint16_t port,
 	if (ret != 0) {
 		R_ERROR(r, "Failed to init threading!");
 		xret = XRT_ERROR_ALLOCATION;
-		goto err_destroy;
-	}
-
-	ret = os_thread_helper_start(&r->oth, run_thread, r);
-	if (ret != 0) {
-		R_ERROR(r, "Failed to start thread!");
-		xret = XRT_ERROR_ALLOCATION;
-		goto err_destroy;
+		goto err_free;
 	}
 
 
@@ -514,6 +521,16 @@ r_create_devices(uint16_t port,
 	u_var_add_bool(r, &r->latest.right.active, "right.active");
 	u_var_add_pose(r, &r->latest.right.pose, "right.pose");
 
+	xret = xrt_system_context_node_add(xsctx, &r->node);
+	U_LOG_CHK_WITH_GOTO(r->rc.log_level, xret, "xrt_system_context_node_add", err_destroy);
+
+	ret = os_thread_helper_start(&r->oth, run_thread, r);
+	if (ret != 0) {
+		R_ERROR(r, "Failed to start thread!");
+		xret = XRT_ERROR_ALLOCATION;
+		goto err_remove;
+	}
+
 	/*
 	 * Done now.
 	 */
@@ -522,8 +539,16 @@ r_create_devices(uint16_t port,
 
 	return XRT_SUCCESS;
 
+err_remove:
+	xrt_system_context_node_remove(xsctx, &r->node);
 err_destroy:
-	r_hub_system_devices_destroy(&r->base);
+	r_hub_node_destroy(&r->node);
+
+	return xret;
+
+err_free:
+	// Threading and devices are not set up yet, only free the struct.
+	free(r);
 
 	return xret;
 }

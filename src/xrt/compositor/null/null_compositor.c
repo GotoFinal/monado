@@ -22,6 +22,7 @@
 #include "util/u_pacing.h"
 #include "util/u_time.h"
 #include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_verify.h"
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
@@ -600,7 +601,9 @@ null_compositor_get_view_config(struct xrt_compositor_native *xcn,
  */
 
 xrt_result_t
-null_compositor_create_system(struct xrt_device *xdev, struct xrt_system_compositor **out_xsysc)
+null_compositor_create_system(struct xrt_system_context *xsctx,
+                              struct xrt_device *xdev,
+                              struct xrt_system_compositor **out_xsysc)
 {
 	struct null_compositor *c = U_TYPED_CALLOC(struct null_compositor);
 
@@ -665,6 +668,21 @@ null_compositor_create_system(struct xrt_device *xdev, struct xrt_system_composi
 	XRT_MAYBE_UNUSED xrt_result_t xret = u_pa_factory_create(&upaf);
 	assert(xret == XRT_SUCCESS && upaf != NULL);
 
-	return comp_multi_create_system_compositor(&c->base.base, upaf, null_compositor_get_view_config, &c->sys_info,
-	                                           false, out_xsysc);
+	xret = comp_multi_create_system_compositor( //
+	    xsctx,                                  //
+	    &c->base.base,                          //
+	    upaf,                                   //
+	    null_compositor_get_view_config,        //
+	    &c->sys_info,                           //
+	    false,                                  //
+	    out_xsysc);                             //
+	U_LOG_CHK_WITH_GOTO(c->settings.log_level, xret, "comp_multi_create_system_compositor", err_destroy);
+
+	return XRT_SUCCESS;
+
+err_destroy:
+	c->base.base.base.destroy(&c->base.base.base);
+	u_paf_destroy(&upaf);
+
+	return xret;
 }

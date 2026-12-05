@@ -1,4 +1,5 @@
 // Copyright 2019-2022, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -16,6 +17,7 @@
 
 struct comp_target_factory;
 struct u_pacing_app_factory;
+struct xrt_system_context;
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +31,7 @@ extern "C" {
  * @ingroup comp_main
  * @relates xrt_system_compositor
  *
+ * @param xsctx System context for registering the system compositor.
  * @param xdev The head device
  * @param ctf A compositor target factory to force the output device, must remain valid for the lifetime of the
  * compositor. If NULL, factory is automatically selected
@@ -37,7 +40,8 @@ extern "C" {
  * @param out_xsysc The output compositor
  */
 xrt_result_t
-comp_main_create_system_compositor(struct xrt_device *xdev,
+comp_main_create_system_compositor(struct xrt_system_context *xsctx,
+                                   struct xrt_device *xdev,
                                    const struct comp_target_factory *ctf,
                                    struct u_pacing_app_factory *upaf,
                                    struct xrt_system_compositor **out_xsysc);

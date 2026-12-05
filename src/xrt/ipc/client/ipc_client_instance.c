@@ -93,6 +93,7 @@ ipc_client_instance(struct xrt_instance *xinst)
 
 static xrt_result_t
 create_system_compositor(struct ipc_client_instance *ii,
+                         struct xrt_system_context *xsctx,
                          struct xrt_device *xdev,
                          struct xrt_system_compositor **out_xsysc)
 {
@@ -105,7 +106,7 @@ create_system_compositor(struct ipc_client_instance *ii,
 	xina = android_ahardwarebuffer_allocator_create();
 #endif // XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER
 
-	xret = ipc_client_create_system_compositor(&ii->ipc_c, xina, xdev, &xsysc);
+	xret = ipc_client_create_system_compositor(&ii->ipc_c, xsctx, xina, xdev, &xsysc);
 	IPC_CHK_WITH_GOTO(&ii->ipc_c, xret, "ipc_client_create_system_compositor", err_xina);
 
 	// Paranoia.
@@ -153,21 +154,29 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 	assert(*out_xsys == NULL);
 	assert(out_xsysd != NULL);
 	assert(*out_xsysd == NULL);
+	assert(out_xso != NULL);
+	assert(*out_xso == NULL);
 	assert(out_xsysc == NULL || *out_xsysc == NULL);
+
+	struct xrt_system_context *xsctx = NULL;
+	struct xrt_system *xsys = ipc_client_system_create(&ii->ipc_c, &xsctx);
+	if (xsys == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
 
 	struct xrt_system_compositor *xsysc = NULL;
 
 	// Allocate a helper xrt_system_devices struct.
 	struct ipc_client_system_devices *icsd = NULL;
-	xret = ipc_client_system_devices_create(&ii->ipc_c, &icsd);
-	IPC_CHK_AND_RET(&ii->ipc_c, xret, "ipc_client_system_devices_create");
+	xret = ipc_client_system_devices_create(&ii->ipc_c, xsctx, &icsd);
+	IPC_CHK_WITH_GOTO(&ii->ipc_c, xret, "ipc_client_system_devices_create", err_destroy);
 
 	struct xrt_system_devices *xsysd = &icsd->base.base;
 
 	// Query the server for the list of devices
 	struct ipc_device_list device_list = {0};
 	xret = ipc_call_system_devices_get_list(&ii->ipc_c, &device_list);
-	IPC_CHK_AND_RET(&ii->ipc_c, xret, "ipc_call_system_devices_get_list");
+	IPC_CHK_WITH_GOTO(&ii->ipc_c, xret, "ipc_call_system_devices_get_list", err_destroy);
 
 	/*
 	 * static_xdevs on the server is always compacted (contiguous
@@ -224,6 +233,12 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 	// Computed by the service, don't recompute it here.
 	xsysd->supported = ii->ipc_c.ism->supported;
 
+	struct xrt_space_overseer *xso = ipc_client_space_overseer_create(&ii->ipc_c, xsctx);
+	if (xso == NULL) {
+		xret = XRT_ERROR_IPC_FAILURE;
+		goto err_destroy;
+	}
+
 	// Done here now.
 	if (out_xsysc == NULL) {
 		goto out;
@@ -235,15 +250,17 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 		goto err_destroy;
 	}
 
-	xret = create_system_compositor(ii, xsysd->static_roles.head, &xsysc);
+	xret = create_system_compositor(ii, xsctx, xsysd->static_roles.head, &xsysc);
 	if (xret != XRT_SUCCESS) {
 		goto err_destroy;
 	}
 
+	ipc_client_system_set_system_compositor(xsys, xsysc);
+
 out:
-	*out_xsys = ipc_client_system_create(&ii->ipc_c, xsysc);
+	*out_xsys = xsys;
 	*out_xsysd = xsysd;
-	*out_xso = ipc_client_space_overseer_create(&ii->ipc_c);
+	*out_xso = xso;
 
 	if (xsysc != NULL) {
 		assert(out_xsysc != NULL);
@@ -253,7 +270,7 @@ out:
 	return XRT_SUCCESS;
 
 err_destroy:
-	xrt_system_devices_destroy(&xsysd);
+	xrt_system_destroy(&xsys);
 
 	return xret;
 }

@@ -83,9 +83,6 @@ oxr_instance_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 	u_debug_gui_stop(&inst->debug_ui);
 #endif
 
-	// Does a null-ptr check.
-	xrt_syscomp_destroy(&inst->system.xsysc);
-
 	u_var_remove_root((void *)inst);
 
 	if (inst->action_context != NULL) {
@@ -114,9 +111,11 @@ oxr_instance_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 		os_mutex_destroy(&inst->system.view_config_mutex);
 	}
 
-	xrt_space_overseer_destroy(&inst->system.xso);
-	xrt_system_devices_destroy(&inst->system.xsysd);
 	xrt_app_system_destroy(&inst->system.xasys);
+
+	inst->system.xsysc = NULL;
+	inst->system.xso = NULL;
+	inst->system.xsysd = NULL;
 	xrt_system_destroy(&inst->system.xsys);
 
 	xrt_app_instance_destroy(&inst->xainst);

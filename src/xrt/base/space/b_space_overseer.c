@@ -12,6 +12,7 @@
 #include "xrt/xrt_space.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_session.h"
+#include "xrt/xrt_system_context.h"
 #include "xrt/xrt_tracking.h"
 
 #include "os/os_time.h"
@@ -108,6 +109,9 @@ struct u_space
 struct b_space_overseer
 {
 	struct xrt_space_overseer base;
+
+	//! System node for coordinated teardown.
+	struct xrt_system_node node;
 
 	//! Main graph lock.
 	pthread_rwlock_t lock;
@@ -1507,9 +1511,22 @@ err_unlock:
 }
 
 static void
-destroy(struct xrt_space_overseer *xso)
+node_break_apart(struct xrt_system_node *node)
 {
-	struct b_space_overseer *uso = b_space_overseer(xso);
+	/*
+	 * NO-OP: b_space_overseer has no background threads, broadcast outlives
+	 * b_system_context_fini, devices outlive b_space_overseer in LIFO
+	 * teardown, and all sessions are destroyed before xrt_system_destroy so
+	 * no outgoing notifications occur during teardown.
+	 */
+	(void)node;
+}
+
+static void
+node_destroy(struct xrt_system_node *node)
+{
+	struct b_space_overseer *uso = container_of(node, struct b_space_overseer, node);
+	struct xrt_space_overseer *xso = &uso->base;
 
 	xrt_space_reference(&uso->base.semantic.unbounded, NULL);
 	xrt_space_reference(&uso->base.semantic.stage, NULL);
@@ -1546,7 +1563,9 @@ destroy(struct xrt_space_overseer *xso)
  */
 
 xrt_result_t
-b_space_overseer_create(struct xrt_session_event_sink *broadcast, struct b_space_overseer **out_uso)
+b_space_overseer_create(struct xrt_system_context *xsctx,
+                        struct xrt_session_event_sink *broadcast,
+                        struct b_space_overseer **out_uso)
 {
 	struct b_space_overseer *uso = U_TYPED_CALLOC(struct b_space_overseer);
 	uso->base.create_local_space = create_local_space;
@@ -1567,7 +1586,8 @@ b_space_overseer_create(struct xrt_session_event_sink *broadcast, struct b_space
 	uso->base.add_device = add_device;
 	uso->base.remove_device = remove_device;
 	uso->base.attach_device = attach_device;
-	uso->base.destroy = destroy;
+	uso->node.break_apart = node_break_apart;
+	uso->node.destroy = node_destroy;
 	uso->broadcast = broadcast;
 
 	XRT_MAYBE_UNUSED int ret = 0;
@@ -1583,9 +1603,18 @@ b_space_overseer_create(struct xrt_session_event_sink *broadcast, struct b_space
 
 	create_and_set_root_space(uso);
 
+	xrt_result_t xret = xrt_system_context_node_add(xsctx, &uso->node);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "xrt_system_context_node_add", err_destroy);
+
 	*out_uso = uso;
 
 	return XRT_SUCCESS;
+
+err_destroy:
+	node_break_apart(&uso->node);
+	node_destroy(&uso->node);
+
+	return xret;
 }
 
 void

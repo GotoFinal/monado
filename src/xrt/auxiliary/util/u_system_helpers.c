@@ -62,6 +62,7 @@ xdev_has_input(const struct xrt_device *xdev, enum xrt_input_name name)
 
 xrt_result_t
 u_system_devices_create_from_prober(struct xrt_instance *xinst,
+                                    struct xrt_system_context *xsctx,
                                     struct xrt_session_event_sink *broadcast,
                                     struct xrt_system_devices **out_xsysd,
                                     struct xrt_space_overseer **out_xso)
@@ -86,7 +87,7 @@ u_system_devices_create_from_prober(struct xrt_instance *xinst,
 		return xret;
 	}
 
-	return xrt_prober_create_system(xp, broadcast, out_xsysd, out_xso);
+	return xrt_prober_create_system(xp, xsctx, broadcast, out_xsysd, out_xso);
 }
 
 struct xrt_device *

@@ -118,6 +118,7 @@ static xrt_result_t
 remote_open_system(struct xrt_builder *xb,
                    cJSON *config,
                    struct xrt_prober *xp,
+                   struct xrt_system_context *xsctx,
                    struct xrt_session_event_sink *broadcast,
                    struct xrt_system_devices **out_xsysd,
                    struct xrt_space_overseer **out_xso)
@@ -138,20 +139,20 @@ remote_open_system(struct xrt_builder *xb,
 	};
 	get_settings(config, &settings); // Leaves the defaults on failure.
 
+	struct xrt_system_devices *xsysd = NULL;
+	xrt_result_t xret = r_create_devices(xsctx, settings.port, settings.view_count, settings.w_pixels,
+	                                     settings.h_pixels, settings.w_meters, settings.h_meters, &xsysd);
+	U_LOG_CHK_AND_RET(u_log_get_global_level(), xret, "r_create_devices");
+
+	// xsysd is registered with xsctx and will be torn down by the caller on error.
 	struct b_space_overseer *uso = NULL;
-	xrt_result_t xret = b_space_overseer_create(broadcast, &uso);
+	xret = b_space_overseer_create(xsctx, broadcast, &uso);
 	U_LOG_CHK_AND_RET(u_log_get_global_level(), xret, "b_space_overseer_create");
 	struct xrt_space_overseer *xso = (struct xrt_space_overseer *)uso;
 
-	xret = r_create_devices(settings.port, settings.view_count, settings.w_pixels, settings.h_pixels,
-	                        settings.w_meters, settings.h_meters, out_xsysd);
-	if (xret != XRT_SUCCESS) {
-		xrt_space_overseer_destroy(&xso);
-		return xret;
-	}
+	remote_builder_setup_space_overseer(uso, xsysd);
 
-	remote_builder_setup_space_overseer(uso, *out_xsysd);
-
+	*out_xsysd = xsysd;
 	*out_xso = xso;
 	return XRT_SUCCESS;
 }

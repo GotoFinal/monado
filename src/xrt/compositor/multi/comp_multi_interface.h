@@ -1,4 +1,5 @@
 // Copyright 2021, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -17,6 +18,7 @@ extern "C" {
 #endif
 
 struct u_pacing_app_factory;
+struct xrt_system_context;
 
 
 typedef xrt_result_t (*comp_multi_view_config_callback_func_t)(struct xrt_compositor_native *xcn,
@@ -26,19 +28,23 @@ typedef xrt_result_t (*comp_multi_view_config_callback_func_t)(struct xrt_compos
 /*!
  * Create a "system compositor" that can handle multiple clients (each
  * through a "multi compositor") and that drives a single native compositor.
- * Both the native compositor and the pacing factory is owned by the system
- * compositor and destroyed by it.
  *
- * @param xcn           Native compositor that client are multi-plexed to.
+ * Ownership of @p xcn and @p upaf transfers to the system compositor only on
+ * @ref XRT_SUCCESS (on failure the caller remains responsible for destroying
+ * them). The created @p out_xsysc is registered with and owned by @p xsctx.
+ *
+ * @param xsctx         System context that owns the created system compositor.
+ * @param xcn           Native compositor that clients are multiplexed to.
  * @param upaf          App pacing factory, one pacer created per client.
  * @param xsci          Information to be exposed.
  * @param do_warm_start Should we always submit a frame at startup.
- * @param out_xsysc     Created @ref xrt_system_compositor.
+ * @param out_xsysc     Created @ref xrt_system_compositor, owned by @p xsctx.
  *
  * @public @memberof multi_system_compositor
  */
 xrt_result_t
-comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+comp_multi_create_system_compositor(struct xrt_system_context *xsctx,
+                                    struct xrt_compositor_native *xcn,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,

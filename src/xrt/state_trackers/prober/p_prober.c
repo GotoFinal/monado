@@ -100,6 +100,7 @@ p_dump(struct xrt_prober *xp, bool use_stdout);
 
 static xrt_result_t
 p_create_system(struct xrt_prober *xp,
+                struct xrt_system_context *xsctx,
                 struct xrt_session_event_sink *broadcast,
                 struct xrt_system_devices **out_xsysd,
                 struct xrt_space_overseer **out_xso);
@@ -1012,6 +1013,7 @@ p_dump(struct xrt_prober *xp, bool use_stdout)
 
 static xrt_result_t
 p_create_system(struct xrt_prober *xp,
+                struct xrt_system_context *xsctx,
                 struct xrt_session_event_sink *broadcast,
                 struct xrt_system_devices **out_xsysd,
                 struct xrt_space_overseer **out_xso)
@@ -1116,6 +1118,7 @@ p_create_system(struct xrt_prober *xp,
 		    select,                     //
 		    p->json.root,               //
 		    xp,                         //
+		    xsctx,                      //
 		    broadcast,                  //
 		    out_xsysd,                  //
 		    out_xso);                   //

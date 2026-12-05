@@ -81,8 +81,8 @@ cli_cmd_probe(int argc, const char **argv)
 	struct xrt_auto_prober **auto_probers;
 	ret = xrt_prober_get_builders(xp, &builder_count, &builders, &num_entries, &entries, &auto_probers);
 	if (ret != 0) {
-		xrt_space_overseer_destroy(&xso);
-		xrt_system_devices_destroy(&xsysd);
+		xso = NULL;
+		xsysd = NULL;
 		xrt_system_destroy(&xsys);
 		return do_exit(&xi, ret);
 	}
@@ -127,8 +127,8 @@ cli_cmd_probe(int argc, const char **argv)
 
 	printf(" :: Destroying probed devices\n");
 
-	xrt_space_overseer_destroy(&xso);
-	xrt_system_devices_destroy(&xsysd);
+	xso = NULL;
+	xsysd = NULL;
 	xrt_system_destroy(&xsys);
 
 	// End of program

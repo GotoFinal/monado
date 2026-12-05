@@ -1581,8 +1581,8 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 	}
 	if (m_xsysd->static_roles.head == NULL) {
 		ovrd_log("Didn't get a HMD device!\n");
-		xrt_space_overseer_destroy(&m_xso);
-		xrt_system_devices_destroy(&m_xsysd);
+		m_xso = NULL;
+		m_xsysd = NULL;
 		xrt_system_destroy(&m_xsys);
 		xrt_instance_destroy(&m_xinst);
 		return vr::VRInitError_Init_HmdNotFound;
@@ -1631,8 +1631,8 @@ CServerDriver_Monado::Cleanup()
 		m_MonadoDeviceDriver = NULL;
 	}
 
-	xrt_space_overseer_destroy(&m_xso);
-	xrt_system_devices_destroy(&m_xsysd);
+	m_xso = NULL;
+	m_xsysd = NULL;
 	xrt_system_destroy(&m_xsys);
 	m_xhmd = NULL;
 	m_left->m_xdev = NULL;

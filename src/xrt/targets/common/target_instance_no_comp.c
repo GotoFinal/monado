@@ -55,6 +55,7 @@ t_instance_create_system(struct xrt_instance *xinst,
 
 	xret = u_system_devices_create_from_prober( //
 	    xinst,                                  //
+	    &bsys->ctx.base,                        //
 	    &bsys->broadcast,                       //
 	    &xsysd,                                 //
 	    &xso);                                  //

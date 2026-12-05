@@ -9,6 +9,7 @@
  */
 
 #include "xrt/xrt_system.h"
+#include "xrt/xrt_system_context.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_tracking.h"
@@ -132,14 +133,14 @@ struct sdl_program
 	//! System devices base.
 	struct xrt_system_devices xsysd_base;
 
+	//! System node for @ref xsysd_base teardown.
+	struct xrt_system_node xsysd_node;
+
 	//! Space overseer, implemented for now using helper code.
 	struct xrt_space_overseer *xso;
 
 	//! SDL compositor struct.
 	struct sdl_compositor c;
-
-	//! Created system compositor.
-	struct xrt_system_compositor *xsysc;
 
 	//! Inputs exposed by the SDL device.
 	struct xrt_input inputs[1];
@@ -189,12 +190,6 @@ static inline struct sdl_program *
 from_xinst(struct xrt_instance *xinst)
 {
 	return container_of(xinst, struct sdl_program, xinst_base);
-}
-
-static inline struct sdl_program *
-from_xsysd(struct xrt_system_devices *xsysd)
-{
-	return container_of(xsysd, struct sdl_program, xsysd_base);
 }
 
 static inline struct sdl_program *
@@ -340,20 +335,14 @@ sdl_swapchain_import(struct xrt_compositor *xc,
  */
 
 /*!
- * Initializes the compositor part of the SDL program.
- *
- * @ingroup sdl_test
- */
-void
-sdl_compositor_init(struct sdl_program *sp);
-
-/*!
  * Creates the system compositor that wraps the native compositor.
  *
  * @ingroup sdl_test
  */
 xrt_result_t
-sdl_compositor_create_system(struct sdl_program *sp, struct xrt_system_compositor **out_xsysc);
+sdl_compositor_create_system(struct sdl_program *sp,
+                             struct xrt_system_context *xsctx,
+                             struct xrt_system_compositor **out_xsysc);
 
 
 /*

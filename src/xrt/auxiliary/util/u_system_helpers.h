@@ -23,6 +23,7 @@ extern "C" {
 struct xrt_device;
 struct xrt_session_event_sink;
 struct xrt_space_overseer;
+struct xrt_system_context;
 
 /*!
  * Takes a @ref xrt_instance, gets the prober from it and then uses the prober
@@ -32,6 +33,7 @@ struct xrt_space_overseer;
  */
 xrt_result_t
 u_system_devices_create_from_prober(struct xrt_instance *xinst,
+                                    struct xrt_system_context *xsctx,
                                     struct xrt_session_event_sink *broadcast,
                                     struct xrt_system_devices **out_xsysd,
                                     struct xrt_space_overseer **out_xso);

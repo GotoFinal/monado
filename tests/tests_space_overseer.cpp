@@ -14,6 +14,7 @@
 #include "util/u_tracking_origin.h"
 
 #include "b_space_overseer.h"
+#include "b_system_context.h"
 
 #include "catch_amalgamated.hpp"
 
@@ -25,18 +26,21 @@ namespace {
 
 struct Fixture
 {
+	b_system_context bsctx = {};
 	xrt_space_overseer *xso = nullptr;
 
 	Fixture()
 	{
+		REQUIRE(b_system_context_init(&bsctx));
 		b_space_overseer *uso = nullptr;
-		REQUIRE(b_space_overseer_create(nullptr, &uso) == XRT_SUCCESS);
+		REQUIRE(b_space_overseer_create(&bsctx.base, nullptr, &uso) == XRT_SUCCESS);
 		xso = (xrt_space_overseer *)uso;
 	}
 
 	~Fixture()
 	{
-		xrt_space_overseer_destroy(&xso);
+		xso = nullptr;
+		b_system_context_fini(&bsctx);
 	}
 };
 

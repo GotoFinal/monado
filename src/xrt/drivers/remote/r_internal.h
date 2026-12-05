@@ -1,4 +1,5 @@
 // Copyright 2020-2022, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -13,6 +14,7 @@
 
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_system.h"
+#include "xrt/xrt_system_context.h"
 #include "xrt/xrt_tracking.h"
 
 #include "os/os_threading.h"
@@ -33,6 +35,9 @@ struct r_hub
 {
 	// System devices wrapper.
 	struct xrt_system_devices base;
+
+	//! System node for coordinated teardown.
+	struct xrt_system_node node;
 
 	//! Origin for all locations.
 	struct xrt_tracking_origin origin;

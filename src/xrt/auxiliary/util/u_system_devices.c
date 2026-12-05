@@ -15,12 +15,10 @@
 
 void
 u_system_devices_populate_function_pointers(struct xrt_system_devices *xsysd,
-                                            u_system_devices_get_roles_function_t get_roles_fn,
-                                            u_system_devices_destroy_function_t destroy_fn)
+                                            u_system_devices_get_roles_function_t get_roles_fn)
 {
 	assert(xsysd != NULL);
 	assert(get_roles_fn != NULL);
-	assert(destroy_fn != NULL);
 
 	xsysd->get_roles = get_roles_fn;
 	xsysd->create_body_tracker = u_system_devices_ni_create_body_tracker;
@@ -28,5 +26,4 @@ u_system_devices_populate_function_pointers(struct xrt_system_devices *xsysd,
 	xsysd->create_io_cache = u_system_devices_ni_create_io_cache;
 	xsysd->feature_inc = u_system_devices_ni_feature_inc;
 	xsysd->feature_dec = u_system_devices_ni_feature_dec;
-	xsysd->destroy = destroy_fn;
 }

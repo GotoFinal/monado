@@ -115,7 +115,8 @@ struct t_builder
  * @ingroup xrt_iface
  */
 xrt_result_t
-t_builder_create_space_overseer_legacy(struct xrt_session_event_sink *broadcast,
+t_builder_create_space_overseer_legacy(struct xrt_system_context *xsctx,
+                                       struct xrt_session_event_sink *broadcast,
                                        struct xrt_device *head,
                                        struct xrt_device *eyes,
                                        struct xrt_device *left,
@@ -143,6 +144,7 @@ xrt_result_t
 t_builder_roles_helper_open_system(struct xrt_builder *xb,
                                    cJSON *config,
                                    struct xrt_prober *xp,
+                                   struct xrt_system_context *xsctx,
                                    struct xrt_session_event_sink *broadcast,
                                    struct xrt_system_devices **out_xsysd,
                                    struct xrt_space_overseer **out_xso,
@@ -163,6 +165,7 @@ xrt_result_t
 t_builder_open_system_static_roles(struct xrt_builder *xb,
                                    cJSON *config,
                                    struct xrt_prober *xp,
+                                   struct xrt_system_context *xsctx,
                                    struct xrt_session_event_sink *broadcast,
                                    struct xrt_system_devices **out_xsysd,
                                    struct xrt_space_overseer **out_xso);

@@ -43,7 +43,9 @@
 DEBUG_GET_ONCE_BOOL_OPTION(use_null, "XRT_COMPOSITOR_NULL", USE_NULL_DEFAULT)
 
 xrt_result_t
-null_compositor_create_system(struct xrt_device *xdev, struct xrt_system_compositor **out_xsysc);
+null_compositor_create_system(struct xrt_system_context *xsctx,
+                              struct xrt_device *xdev,
+                              struct xrt_system_compositor **out_xsysc);
 
 
 
@@ -93,12 +95,11 @@ t_instance_create_system(struct xrt_instance *xinst,
 
 	xret = u_system_devices_create_from_prober( //
 	    xinst,                                  // xinst
+	    &bsys->ctx.base,                        // xsctx
 	    &bsys->broadcast,                       // broadcast
 	    &xsysd,                                 // out_xsysd
 	    &xso);                                  // out_xso
-	if (xret != XRT_SUCCESS) {
-		return xret;
-	}
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "u_system_devices_create_from_prober", err_destroy);
 
 	// Early out if we only want devices.
 	if (out_xsysc == NULL) {
@@ -112,7 +113,7 @@ t_instance_create_system(struct xrt_instance *xinst,
 
 #ifdef XRT_MODULE_COMPOSITOR_NULL
 	if (use_null) {
-		xret = null_compositor_create_system(head, &xsysc);
+		xret = null_compositor_create_system(&bsys->ctx.base, head, &xsysc);
 	}
 #else
 	if (use_null) {
@@ -123,7 +124,7 @@ t_instance_create_system(struct xrt_instance *xinst,
 
 #ifdef XRT_MODULE_COMPOSITOR_MAIN
 	if (xret == XRT_SUCCESS && xsysc == NULL) {
-		xret = comp_main_create_system_compositor(head, NULL, NULL, &xsysc);
+		xret = comp_main_create_system_compositor(&bsys->ctx.base, head, NULL, NULL, &xsysc);
 	}
 #else
 	if (!use_null) {
@@ -153,8 +154,6 @@ out:
 
 
 err_destroy:
-	xrt_space_overseer_destroy(&xso);
-	xrt_system_devices_destroy(&xsysd);
 	b_system_destroy(&bsys);
 
 	return xret;

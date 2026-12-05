@@ -168,10 +168,22 @@ notify_chirality(struct b_system_devices_static *bsysds)
  */
 
 static void
-destroy(struct xrt_system_devices *xsysd)
+node_break_apart(struct xrt_system_node *node)
 {
-	b_system_devices_close(xsysd);
-	free(xsysd);
+	/*
+	 * NO-OP: Static devices and xfctx are torn down in b_system_devices_close
+	 * during Phase 2 after sibling nodes (compositor, space overseer) are destroyed.
+	 */
+	(void)node;
+}
+
+static void
+node_destroy(struct xrt_system_node *node)
+{
+	struct b_system_devices *bsysd = container_of(node, struct b_system_devices, node);
+
+	b_system_devices_close(&bsysd->base);
+	free(bsysd);
 }
 
 static xrt_result_t
@@ -288,18 +300,27 @@ create_io_cache(struct xrt_system_devices *xsysd, struct xrt_space_overseer *xso
  */
 
 xrt_result_t
-b_system_devices_allocate(struct b_system_devices **out_bsysd)
+b_system_devices_allocate(struct xrt_system_context *xsctx, struct b_system_devices **out_bsysd)
 {
 	struct b_system_devices *bsysd = U_TYPED_CALLOC(struct b_system_devices);
-	bsysd->base.destroy = destroy;
 	bsysd->base.create_body_tracker = create_body_tracker;
 	bsysd->base.create_hand_tracker = create_hand_tracker;
 	bsysd->base.create_io_cache = create_io_cache;
+	bsysd->node.break_apart = node_break_apart;
+	bsysd->node.destroy = node_destroy;
 	u_tracking_origin_init(&bsysd->origin, XRT_TRACKING_TYPE_NONE, "System Tracking");
+
+	xrt_result_t xret = xrt_system_context_node_add(xsctx, &bsysd->node);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "xrt_system_context_node_add", err_free);
 
 	*out_bsysd = bsysd;
 
 	return XRT_SUCCESS;
+
+err_free:
+	free(bsysd);
+
+	return xret;
 }
 
 void
@@ -315,21 +336,31 @@ b_system_devices_close(struct xrt_system_devices *xsysd)
 }
 
 xrt_result_t
-b_system_devices_static_allocate(struct b_system_devices_static **out_bsysds)
+b_system_devices_static_allocate(struct xrt_system_context *xsctx, struct b_system_devices_static **out_bsysds)
 {
 	struct b_system_devices_static *bsysds = U_TYPED_CALLOC(struct b_system_devices_static);
 
-	u_system_devices_populate_function_pointers(&bsysds->base.base, get_roles, destroy);
+	u_system_devices_populate_function_pointers(&bsysds->base.base, get_roles);
 	bsysds->base.base.create_body_tracker = create_body_tracker;
 	bsysds->base.base.create_hand_tracker = create_hand_tracker;
 	bsysds->base.base.create_io_cache = create_io_cache;
 	bsysds->base.base.feature_inc = feature_inc;
 	bsysds->base.base.feature_dec = feature_dec;
+	bsysds->base.node.break_apart = node_break_apart;
+	bsysds->base.node.destroy = node_destroy;
 	u_tracking_origin_init(&bsysds->base.origin, XRT_TRACKING_TYPE_NONE, "System Tracking");
+
+	xrt_result_t xret = xrt_system_context_node_add(xsctx, &bsysds->base.node);
+	U_LOG_CHK_WITH_GOTO(u_log_get_global_level(), xret, "xrt_system_context_node_add", err_free);
 
 	*out_bsysds = bsysds;
 
 	return XRT_SUCCESS;
+
+err_free:
+	free(bsysds);
+
+	return xret;
 }
 
 xrt_result_t

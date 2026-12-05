@@ -35,6 +35,7 @@ struct xrt_prober_entry_lists;
 struct xrt_auto_prober;
 struct xrt_tracking_factory;
 struct xrt_builder;
+struct xrt_system_context;
 struct xrt_system_devices;
 struct xrt_space_overseer;
 struct xrt_session_event_sink;
@@ -189,6 +190,7 @@ struct xrt_prober
 	 * Create system devices.
 	 *
 	 * @param[in]  xp        Prober self parameter.
+	 * @param[in]  xsctx     System context for registering system nodes.
 	 * @param[in]  broadcast Event sink that broadcasts events to all sessions.
 	 * @param[out] out_xsysd Return of system devices, the pointed pointer must be NULL.
 	 * @param[out] out_xso   Return of the @ref xrt_space_overseer, the pointed pointer must be NULL.
@@ -196,6 +198,7 @@ struct xrt_prober
 	 * @note Code consuming this interface should use xrt_prober_create_system()
 	 */
 	xrt_result_t (*create_system)(struct xrt_prober *xp,
+	                              struct xrt_system_context *xsctx,
 	                              struct xrt_session_event_sink *broadcast,
 	                              struct xrt_system_devices **out_xsysd,
 	                              struct xrt_space_overseer **out_xso);
@@ -398,11 +401,12 @@ xrt_prober_dump(struct xrt_prober *xp, bool use_stdout)
  */
 XRT_NONNULL_ALL static inline xrt_result_t
 xrt_prober_create_system(struct xrt_prober *xp,
+                         struct xrt_system_context *xsctx,
                          struct xrt_session_event_sink *broadcast,
                          struct xrt_system_devices **out_xsysd,
                          struct xrt_space_overseer **out_xso)
 {
-	return xp->create_system(xp, broadcast, out_xsysd, out_xso);
+	return xp->create_system(xp, xsctx, broadcast, out_xsysd, out_xso);
 }
 
 /*!
@@ -628,8 +632,9 @@ struct xrt_builder
 	 * We are now committed to opening these devices.
 	 *
 	 * @param[in]  xb        Builder self parameter.
-	 * @param[in]  xp        Prober
 	 * @param[in]  config    JSON config object if found for this setter upper.
+	 * @param[in]  xp        Prober
+	 * @param[in]  xsctx     System context for registering system nodes.
 	 * @param[in]  broadcast Event sink that broadcasts events to all sessions.
 	 * @param[out] out_xsysd Return of system devices, the pointed pointer must be NULL.
 	 * @param[out] out_xso   Return of the @ref xrt_space_overseer, the pointed pointer must be NULL.
@@ -639,6 +644,7 @@ struct xrt_builder
 	xrt_result_t (*open_system)(struct xrt_builder *xb,
 	                            cJSON *config,
 	                            struct xrt_prober *xp,
+	                            struct xrt_system_context *xsctx,
 	                            struct xrt_session_event_sink *broadcast,
 	                            struct xrt_system_devices **out_xsysd,
 	                            struct xrt_space_overseer **out_xso);
@@ -678,11 +684,12 @@ XRT_NONNULL_ALL static inline xrt_result_t
 xrt_builder_open_system(struct xrt_builder *xb,
                         cJSON *config,
                         struct xrt_prober *xp,
+                        struct xrt_system_context *xsctx,
                         struct xrt_session_event_sink *broadcast,
                         struct xrt_system_devices **out_xsysd,
                         struct xrt_space_overseer **out_xso)
 {
-	return xb->open_system(xb, config, xp, broadcast, out_xsysd, out_xso);
+	return xb->open_system(xb, config, xp, xsctx, broadcast, out_xsysd, out_xso);
 }
 
 /*!

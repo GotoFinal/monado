@@ -12,6 +12,7 @@
 
 #include "xrt/xrt_frame.h"
 #include "xrt/xrt_system.h"
+#include "xrt/xrt_system_context.h"
 #include "xrt/xrt_tracking.h"
 
 #ifdef __cplusplus
@@ -23,15 +24,18 @@ struct xrt_session_event_sink;
 /*!
  * Helper struct to manage devices by implementing the @ref xrt_system_devices.
  *
- * The default destroy function that is set by @ref b_system_devices_allocate
- * will first destroy all of the @ref xrt_device and then destroy all nodes
- * in the @ref xrt_frame_context.
+ * Registered with @ref xrt_system_context on allocation; teardown destroys all
+ * of the @ref xrt_device and then destroys all nodes in the
+ * @ref xrt_frame_context.
  *
  * @ingroup base
  */
 struct b_system_devices
 {
 	struct xrt_system_devices base;
+
+	//! System node for coordinated teardown.
+	struct xrt_system_node node;
 
 	//! Optional frame context for visual tracking.
 	struct xrt_frame_context xfctx;
@@ -52,15 +56,15 @@ b_system_devices(struct xrt_system_devices *xsysd)
 }
 
 /*!
- * Allocates a empty @ref b_system_devices to be filled in by the caller, only
- * the destroy function is filled in.
+ * Allocates an empty @ref b_system_devices to be filled in by the caller and
+ * registers it with @p xsctx for teardown.
  *
  * @param[out] out_bsysd Pointer to receive the allocated system devices.
  *
  * @ingroup base
  */
 xrt_result_t
-b_system_devices_allocate(struct b_system_devices **out_bsysd);
+b_system_devices_allocate(struct xrt_system_context *xsctx, struct b_system_devices **out_bsysd);
 
 /*!
  * Destroys all devices and clears out the frame context, doesn't free the
@@ -71,27 +75,6 @@ b_system_devices_allocate(struct b_system_devices **out_bsysd);
  */
 void
 b_system_devices_close(struct xrt_system_devices *xsysd);
-
-/*!
- * Destroy an b_system_devices_allocate and owned devices - helper function.
- *
- * @param[in,out] bsysd_ptr A pointer to the b_system_devices_allocate struct pointer.
- *
- * Will destroy the system devices if *bsysd_ptr is not NULL. Will then set *bsysd_ptr to NULL.
- *
- * @public @memberof b_system_devices_allocate
- */
-static inline void
-b_system_devices_destroy(struct b_system_devices **bsysd_ptr)
-{
-	struct b_system_devices *bsysd = *bsysd_ptr;
-	if (bsysd == NULL) {
-		return;
-	}
-
-	*bsysd_ptr = NULL;
-	bsysd->base.destroy(&bsysd->base);
-}
 
 
 /*
@@ -129,15 +112,15 @@ b_system_devices_static(struct xrt_system_devices *xsysd)
 }
 
 /*!
- * Allocates a empty @ref b_system_devices to be filled in by the caller, only
- * the destroy function is filled in.
+ * Allocates an empty @ref b_system_devices_static to be filled in by the caller
+ * and registers it with @p xsctx for teardown.
  *
  * @param[out] out_bsysds Pointer to receive the allocated system devices.
  *
  * @ingroup base
  */
 xrt_result_t
-b_system_devices_static_allocate(struct b_system_devices_static **out_bsysds);
+b_system_devices_static_allocate(struct xrt_system_context *xsctx, struct b_system_devices_static **out_bsysds);
 
 /*!
  * Finalizes the static struct with the given input devices, the system devices

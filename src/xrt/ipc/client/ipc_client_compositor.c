@@ -12,6 +12,7 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_defines.h"
+#include "xrt/xrt_system_context.h"
 #include "xrt/xrt_config_os.h"
 
 
@@ -62,6 +63,9 @@ struct ipc_client_compositor
 
 	//! Should be turned into its own object.
 	struct xrt_system_compositor system;
+
+	//! System node for coordinated teardown.
+	struct xrt_system_node node;
 
 	struct ipc_connection *ipc_c;
 
@@ -984,10 +988,17 @@ ipc_syscomp_get_view_config(struct xrt_system_compositor *xsc,
 	return XRT_SUCCESS;
 }
 
-void
-ipc_syscomp_destroy(struct xrt_system_compositor *xsc)
+static void
+ipc_syscomp_node_break_apart(struct xrt_system_node *node)
 {
-	struct ipc_client_compositor *icc = container_of(xsc, struct ipc_client_compositor, system);
+	// NO-OP: Client system compositor is an IPC proxy with no background threads.
+	(void)node;
+}
+
+static void
+ipc_syscomp_node_destroy(struct xrt_system_node *node)
+{
+	struct ipc_client_compositor *icc = container_of(node, struct ipc_client_compositor, node);
 
 	// Does null checking.
 	xrt_images_destroy(&icc->xina);
@@ -1038,6 +1049,7 @@ ipc_client_create_native_compositor(struct xrt_system_compositor *xsysc,
 
 xrt_result_t
 ipc_client_create_system_compositor(struct ipc_connection *ipc_c,
+                                    struct xrt_system_context *xsctx,
                                     struct xrt_image_native_allocator *xina,
                                     struct xrt_device *xdev,
                                     struct xrt_system_compositor **out_xcs)
@@ -1046,14 +1058,23 @@ ipc_client_create_system_compositor(struct ipc_connection *ipc_c,
 
 	c->system.create_native_compositor = ipc_syscomp_create_native_compositor;
 	c->system.get_view_config = ipc_syscomp_get_view_config;
-	c->system.destroy = ipc_syscomp_destroy;
+	c->node.break_apart = ipc_syscomp_node_break_apart;
+	c->node.destroy = ipc_syscomp_node_destroy;
 	c->ipc_c = ipc_c;
 	c->xina = xina;
 
 	// Fetch info from the system compositor.
 	get_system_info(c, &c->system.info);
 
+	xrt_result_t xret = xrt_system_context_node_add(xsctx, &c->node);
+	IPC_CHK_WITH_GOTO(ipc_c, xret, "xrt_system_context_node_add", err_free);
+
 	*out_xcs = &c->system;
 
 	return XRT_SUCCESS;
+
+err_free:
+	free(c);
+
+	return xret;
 }
