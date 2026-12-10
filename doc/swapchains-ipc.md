@@ -16,7 +16,7 @@ loaded into the "client" application. Despite the absence of IPC in this
 scenario, the same basic flow and interaction applies: images are conveyed using
 system ("native") handles.
 
-@mermaid{swapchain_allocation_inproc}
+@mermaid_diagram{swapchain_allocation_inproc}
 
 The control flow makes its way to the main compositor, which, in default
 implementations, uses Vulkan to allocate exportable images.
@@ -26,7 +26,7 @@ implementations, uses Vulkan to allocate exportable images.
 The usual model on desktop is that the images for a given `XrSwapchain` are
 allocated in the service, as shown below.
 
-@mermaid{swapchain_allocation_ipc}
+@mermaid_diagram{swapchain_allocation_ipc}
 
 However, there are two additional paths possible.
 
@@ -41,7 +41,7 @@ allocated in the application process and thus counted against application
 quotas, rather than the service/runtime quotas, avoiding security, privacy, and
 denial-of-service risks.
 
-@mermaid{swapchain_allocation_ipc_xina}
+@mermaid_diagram{swapchain_allocation_ipc_xina}
 
 Generally a XINA used in this way is intended for client-process allocation.
 However, there is an implementation (disabled by default) of a "loopback XINA"
@@ -54,7 +54,7 @@ Direct3D cannot reliably and portably import images allocated in Vulkan. So, if
 an application uses Direct3D, the D3D client compositor does the allocation, on
 the client side, as shown below. The example shown is out-of-process.
 
-@mermaid{swapchain_allocation_ipc_d3d}
+@mermaid_diagram{swapchain_allocation_ipc_d3d}
 
 Note that this pattern is used even when running in-process with D3D, the result
 is a hybrid of this diagram and the first (in-process) diagram, dropping the
