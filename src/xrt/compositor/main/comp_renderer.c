@@ -30,6 +30,7 @@
 #include "util/u_var.h"
 #include "util/u_frame_times_widget.h"
 #include "util/u_debug.h"
+#include "util/u_wait.h"
 
 #include "util/comp_render.h"
 #include "util/comp_high_level_render.h"
@@ -57,6 +58,8 @@
 DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
 // Height of in-headset screenshots in pixels, 0 = the full height of the rendered view.
 DEBUG_GET_ONCE_NUM_OPTION(screenshot_height, "MONADO_SCREENSHOT_HEIGHT", 0)
+// How long before the planned present the present wait starts, below 0 = start it right after presenting.
+DEBUG_GET_ONCE_FLOAT_OPTION(present_wait_lead_ms, "XRT_COMPOSITOR_PRESENT_WAIT_LEAD_MS", 1.0f)
 #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
 
 /*
@@ -137,6 +140,9 @@ struct comp_renderer
 
 	//! GPU readback for screenshots, its own instance so they can be full size while the mirror stays small.
 	struct comp_mirror_to_debug_gui screenshot_readback;
+
+	//! Sleeps until shortly before the planned present, ahead of the present wait.
+	struct os_precise_sleeper present_sleeper;
 
 	//! @}
 
@@ -864,6 +870,8 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	r->fenced_buffer = -1;
 	r->rtr_array = NULL;
 
+	os_precise_sleeper_init(&r->present_sleeper);
+
 	// Setup the scratch images.
 	bool bret = chl_scratch_ensure( //
 	    &c->scratch,                // scratch
@@ -1143,6 +1151,16 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 	uint64_t before_ns = os_monotonic_get_ns();
 
 	if (c->target->wait_for_present_supported) {
+		/*
+		 * NVIDIA's present wait polls in ~20 µs sleeps until the image is
+		 * shown, on this realtime thread. A FIFO present is not shown before
+		 * its planned refresh, so sleep through most of that time instead.
+		 */
+		float lead_ms = debug_get_float_option_present_wait_lead_ms();
+		if (lead_ms >= 0.0f) {
+			u_wait_until(&r->present_sleeper, desired_present_time_ns - time_ms_f_to_ns(lead_ms));
+		}
+
 		// reasonable timeout
 		time_duration_ns timeout_ns = c->frame_interval_ns * 2.5f;
 
@@ -1251,6 +1269,8 @@ renderer_fini(struct comp_renderer *r)
 
 	// Do this after the layer renderer.
 	chl_scratch_free_resources(&r->c->scratch, &r->c->nr);
+
+	os_precise_sleeper_deinit(&r->present_sleeper);
 }
 
 
