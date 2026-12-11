@@ -442,8 +442,17 @@ predict_display_time_with_cadence(const struct pacing_app *pa,
 	return val;
 }
 
+/*!
+ * @param min_app_period_ns The shortest period the app may run at: the display
+ *                          period times the frame divisor. Comparing against
+ *                          the display period alone would wake an app on a
+ *                          divisor right away even when its frame fits its
+ *                          period, so it samples its poses up to a whole app
+ *                          period too early and then waits in xrEndFrame for
+ *                          its delivery slot.
+ */
 static bool
-should_return_immediately(int64_t frame_time_ns, int64_t display_period_ns)
+should_return_immediately(int64_t frame_time_ns, int64_t min_app_period_ns)
 {
 	if (debug_get_bool_option_immediate_wait_frame_return()) {
 		return true;
@@ -452,7 +461,7 @@ should_return_immediately(int64_t frame_time_ns, int64_t display_period_ns)
 	if (debug_get_bool_option_immediate_wait_frame_return_below_refresh()) {
 		int64_t with_margin_ns = frame_time_ns + IMMEDIATE_WAIT_FRAME_RETURN_MARGIN_NS;
 
-		if (with_margin_ns > display_period_ns) {
+		if (with_margin_ns > min_app_period_ns) {
 			return true;
 		}
 	}
@@ -607,7 +616,7 @@ pa_predict(struct u_pacing_app *upa,
 	 * The former uses substantially more power but is sometimes useful in debugging
 	 *.or as a workaround.
 	 */
-	if (should_return_immediately(frame_time_ns, display_period_ns)) {
+	if (should_return_immediately(frame_time_ns, display_period_ns * (int64_t)frame_divisor)) {
 		wake_up_time_ns = now_ns;
 	} else {
 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
