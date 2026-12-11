@@ -373,7 +373,7 @@ mnd_root_get_client_state(mnd_root_t *root, uint32_t client_id, uint32_t *out_fl
 	flags |= (root->app_state.session_overlay) ? MND_CLIENT_SESSION_OVERLAY : 0u;
 	flags |= (!iob->block_poses && !iob->block_hand_tracking && !iob->block_inputs && !iob->block_outputs)
 	             ? MND_CLIENT_IO_ACTIVE
-	             : 0u;
+		     : 0u;
 	flags |= (iob->block_poses) ? MND_CLIENT_POSES_BLOCKED : 0u;
 	flags |= (iob->block_hand_tracking) ? MND_CLIENT_HT_BLOCKED : 0u;
 	flags |= (iob->block_inputs) ? MND_CLIENT_INPUTS_BLOCKED : 0u;
@@ -443,6 +443,72 @@ mnd_root_set_client_io_blocks(mnd_root_t *root, uint32_t client_id, mnd_io_block
 	if (r != XRT_SUCCESS) {
 		PE("Failed to set io blocks for client id: %u.\n", client_id);
 		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+static_assert((int)MND_IO_CATEGORY_POSES == IPC_IO_CATEGORY_POSES &&
+                  (int)MND_IO_CATEGORY_HAND_TRACKING == IPC_IO_CATEGORY_HAND_TRACKING &&
+                  (int)MND_IO_CATEGORY_BUTTONS == IPC_IO_CATEGORY_BUTTONS &&
+                  (int)MND_IO_CATEGORY_TRIGGERS == IPC_IO_CATEGORY_TRIGGERS &&
+                  (int)MND_IO_CATEGORY_THUMBSTICKS == IPC_IO_CATEGORY_THUMBSTICKS &&
+                  (int)MND_IO_CATEGORY_OUTPUTS == IPC_IO_CATEGORY_OUTPUTS &&
+                  (int)MND_IO_CATEGORY_COUNT == IPC_IO_CATEGORY_COUNT,
+              "libmonado and IPC io categories must match");
+static_assert((int)MND_IO_MODE_PASS == IPC_IO_MODE_PASS && (int)MND_IO_MODE_HOLD == IPC_IO_MODE_HOLD &&
+                  (int)MND_IO_MODE_ZERO == IPC_IO_MODE_ZERO,
+              "libmonado and IPC io modes must match");
+
+mnd_result_t
+mnd_root_set_client_io_modes(mnd_root_t *root, uint32_t client_id, const mnd_io_mode_t *modes, uint32_t mode_count)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_CLIENT_ID(client_id);
+	if (mode_count > 0) {
+		CHECK_NOT_NULL(modes);
+	}
+	if (mode_count > MND_IO_CATEGORY_COUNT) {
+		PE("Too many io modes (%u), there are %u categories.\n", mode_count, MND_IO_CATEGORY_COUNT);
+		return MND_ERROR_INVALID_VALUE;
+	}
+
+	struct ipc_client_io_modes io_modes = {0};
+	for (uint32_t i = 0; i < mode_count; i++) {
+		bool holdable = i != MND_IO_CATEGORY_HAND_TRACKING && i != MND_IO_CATEGORY_OUTPUTS;
+		if ((uint32_t)modes[i] > MND_IO_MODE_ZERO || (modes[i] == MND_IO_MODE_HOLD && !holdable)) {
+			PE("Invalid io mode %u for category %u.\n", (uint32_t)modes[i], i);
+			return MND_ERROR_INVALID_VALUE;
+		}
+		io_modes.modes[i] = (uint32_t)modes[i];
+	}
+
+	xrt_result_t r = ipc_call_system_set_client_io_modes(&root->ipc_c, client_id, &io_modes);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set io modes for client id: %u.\n", client_id);
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_get_client_io_modes(mnd_root_t *root, uint32_t client_id, mnd_io_mode_t *out_modes, uint32_t mode_count)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_CLIENT_ID(client_id);
+	if (mode_count > 0) {
+		CHECK_NOT_NULL(out_modes);
+	}
+
+	mnd_result_t mret = get_client_info(root, client_id);
+	if (mret < 0) {
+		return mret; // Prints error.
+	}
+
+	for (uint32_t i = 0; i < mode_count; i++) {
+		out_modes[i] =
+		    i < IPC_IO_CATEGORY_COUNT ? (mnd_io_mode_t)root->app_state.io_modes.modes[i] : MND_IO_MODE_PASS;
 	}
 
 	return MND_SUCCESS;
@@ -890,7 +956,9 @@ mnd_root_set_reference_space_offset(mnd_root_t *root, mnd_reference_space_type_t
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;
 	case XRT_ERROR_RECENTERING_NOT_SUPPORTED: return MND_ERROR_RECENTERING_NOT_SUPPORTED;
-	case XRT_ERROR_INVALID_ARGUMENT: PE("Offset not finite or its rotation has no length.\n"); return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Offset not finite or its rotation has no length.\n");
+		return MND_ERROR_INVALID_VALUE;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}
@@ -929,7 +997,9 @@ mnd_root_set_tracking_origin_offset(mnd_root_t *root, uint32_t origin_index, con
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;
-	case XRT_ERROR_INVALID_ARGUMENT: PE("Offset not finite or its rotation has no length.\n"); return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Offset not finite or its rotation has no length.\n");
+		return MND_ERROR_INVALID_VALUE;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}
@@ -1279,7 +1349,9 @@ mnd_root_set_default_frame_divisor(mnd_root_t *root, uint32_t divisor)
 	xrt_result_t r = ipc_call_system_set_default_frame_divisor(&root->ipc_c, divisor);
 	switch (r) {
 	case XRT_SUCCESS: return MND_SUCCESS;
-	case XRT_ERROR_INVALID_ARGUMENT: PE("Frame divisor %u out of range.\n", divisor); return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Frame divisor %u out of range.\n", divisor);
+		return MND_ERROR_INVALID_VALUE;
 	default: PE("Failed to set default frame divisor.\n"); return MND_ERROR_OPERATION_FAILED;
 	}
 }
@@ -1293,7 +1365,9 @@ mnd_root_set_client_frame_divisor(mnd_root_t *root, uint32_t client_id, uint32_t
 	xrt_result_t r = ipc_call_system_set_client_frame_divisor(&root->ipc_c, client_id, divisor);
 	switch (r) {
 	case XRT_SUCCESS: return MND_SUCCESS;
-	case XRT_ERROR_INVALID_ARGUMENT: PE("Frame divisor %u out of range.\n", divisor); return MND_ERROR_INVALID_VALUE;
+	case XRT_ERROR_INVALID_ARGUMENT:
+		PE("Frame divisor %u out of range.\n", divisor);
+		return MND_ERROR_INVALID_VALUE;
 	default: PE("Failed to set frame divisor for client id: %u.\n", client_id); return MND_ERROR_OPERATION_FAILED;
 	}
 }

@@ -106,6 +106,8 @@ common_shutdown(volatile struct ipc_client_state *ics)
 
 	ipc_message_channel_close((struct ipc_message_channel *)&ics->imc);
 
+	ipc_server_drop_io_mode_requests_locked(ics->server, ics);
+
 	ipc_shmem_destroy((xrt_shmem_handle_t *)&ics->ism_handle, (void **)&ics->server->isms[ics->server_thread_index],
 	                  sizeof(struct ipc_shared_memory));
 
@@ -191,6 +193,8 @@ common_shutdown(volatile struct ipc_client_state *ics)
 	for (uint32_t i = 0; i < IPC_MAX_CLIENT_APP_INSTANCES; i++) {
 		xrt_app_instance_destroy((struct xrt_app_instance **)&ics->objects.xainsts[i]);
 	}
+
+	ipc_server_client_forget_held_inputs(ics, NULL);
 
 	// Destroy input/output caches owned by this client.
 	for (uint32_t i = 0; i < IPC_MAX_CLIENT_IO_CACHES; i++) {

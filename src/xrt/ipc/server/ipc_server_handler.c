@@ -119,6 +119,113 @@ hold_frozen_controller(volatile struct ipc_client_state *ics_v, uint32_t space_i
 }
 
 
+static struct ipc_held_inputs *
+get_held_inputs(struct ipc_client_state *ics, const void *source, uint64_t generation, uint32_t count)
+{
+	struct ipc_held_inputs *free_slot = NULL;
+	struct ipc_held_inputs *held = NULL;
+	for (uint32_t i = 0; i < IPC_MAX_CLIENT_HELD_INPUT_SOURCES; i++) {
+		struct ipc_held_inputs *slot = &ics->held_inputs[i];
+		if (slot->source == source) {
+			held = slot;
+			break;
+		}
+		if (slot->source == NULL && free_slot == NULL) {
+			free_slot = slot;
+		}
+	}
+
+	if (held != NULL && held->generation == generation && held->count == count) {
+		return held;
+	}
+	if (held == NULL) {
+		held = free_slot;
+	}
+	if (held == NULL) {
+		return NULL;
+	}
+
+	// New or the layout changed: what was held no longer lines up with the inputs.
+	free(held->values);
+	free(held->epochs);
+	held->values = U_TYPED_ARRAY_CALLOC(struct xrt_input, count);
+	held->epochs = U_TYPED_ARRAY_CALLOC(uint32_t, count);
+	if (held->values == NULL || held->epochs == NULL) {
+		free(held->values);
+		free(held->epochs);
+		U_ZERO(held);
+		return NULL;
+	}
+	held->source = source;
+	held->generation = generation;
+	held->count = count;
+
+	return held;
+}
+
+void
+ipc_server_client_filter_inputs(volatile struct ipc_client_state *ics_v,
+                                const void *source,
+                                uint64_t generation,
+                                struct xrt_input *inputs,
+                                uint32_t input_count)
+{
+	// Only this client's own per-client thread touches the held inputs.
+	struct ipc_client_state *ics = (struct ipc_client_state *)ics_v;
+	struct ipc_held_inputs *held = NULL;
+
+	for (uint32_t i = 0; i < input_count; i++) {
+		enum xrt_input_name name = inputs[i].name;
+		enum ipc_io_category category = ipc_server_input_io_category(name);
+		if (category == IPC_IO_CATEGORY_COUNT) {
+			continue;
+		}
+
+		enum ipc_io_mode mode = ipc_server_client_io_mode(ics_v, category);
+		if (mode == IPC_IO_MODE_ZERO) {
+			// Keep the name, clients find inputs by name.
+			U_ZERO(&inputs[i]);
+			inputs[i].name = name;
+			continue;
+		}
+
+		// Held poses are located from the controller freeze, the input only says they are active.
+		if (mode != IPC_IO_MODE_HOLD || category == IPC_IO_CATEGORY_POSES) {
+			continue;
+		}
+
+		if (held == NULL) {
+			held = get_held_inputs(ics, source, generation, input_count);
+			if (held == NULL) {
+				continue;
+			}
+		}
+
+		uint32_t epoch = ics_v->io_hold_epoch[category];
+		if (held->epochs[i] != epoch) {
+			held->values[i] = inputs[i];
+			held->epochs[i] = epoch;
+		}
+		inputs[i] = held->values[i];
+	}
+}
+
+void
+ipc_server_client_forget_held_inputs(volatile struct ipc_client_state *ics_v, const void *source)
+{
+	struct ipc_client_state *ics = (struct ipc_client_state *)ics_v;
+
+	for (uint32_t i = 0; i < IPC_MAX_CLIENT_HELD_INPUT_SOURCES; i++) {
+		struct ipc_held_inputs *held = &ics->held_inputs[i];
+		if (held->source == NULL || (source != NULL && held->source != source)) {
+			continue;
+		}
+		free(held->values);
+		free(held->epochs);
+		U_ZERO(held);
+	}
+}
+
 void
 ipc_server_tag_controller_pose_space(volatile struct ipc_client_state *ics,
                                      uint32_t space_id,
@@ -310,10 +417,9 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
 		return XRT_SUCCESS;
 	}
 
-	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
 	// Send inputs as varlen data
 	// We don't need to do any filtering, send the inputs as-is.
-	if (!iob->block_poses && !iob->block_hand_tracking && !iob->block_inputs) {
+	if (!ipc_server_client_filters_inputs(ics)) {
 		// Send the full input state
 		xret = ipc_send(imc, xdev->inputs, input_size);
 		IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(inputs)");
@@ -325,7 +431,7 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
 	}
 
 	memcpy(filtered, xdev->inputs, input_size);
-	ipc_server_client_filter_blocked_inputs(ics, filtered, xdev->input_count);
+	ipc_server_client_filter_inputs(ics, xdev, 0, filtered, xdev->input_count);
 
 	xret = ipc_send(imc, filtered, input_size);
 	IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(filtered inputs)");
@@ -342,10 +448,9 @@ send_device_outputs(volatile struct ipc_client_state *ics, struct xrt_device *xd
 		return XRT_SUCCESS;
 	}
 
-	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
 	// Send outputs as varlen data
 	// We don't need to do any filtering, send the outputs as is.
-	if (!iob->block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) != IPC_IO_MODE_ZERO) {
 		// Send the full output state
 		xret = ipc_send(imc, xdev->outputs, output_size);
 		IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(outputs)");
@@ -1696,6 +1801,27 @@ ipc_handle_system_set_client_io_blocks(volatile struct ipc_client_state *_ics,
 }
 
 xrt_result_t
+ipc_handle_system_set_client_io_modes(volatile struct ipc_client_state *_ics,
+                                      uint32_t client_id,
+                                      const struct ipc_client_io_modes *modes)
+{
+	struct ipc_server *s = _ics->server;
+
+	IPC_INFO(s,
+	         "Client %u setting io modes for client %u. (poses=%u hand_tracking=%u buttons=%u triggers=%u "
+	         "thumbsticks=%u outputs=%u)",
+	         _ics->client_state.id, client_id,            //
+	         modes->modes[IPC_IO_CATEGORY_POSES],         //
+	         modes->modes[IPC_IO_CATEGORY_HAND_TRACKING], //
+	         modes->modes[IPC_IO_CATEGORY_BUTTONS],       //
+	         modes->modes[IPC_IO_CATEGORY_TRIGGERS],      //
+	         modes->modes[IPC_IO_CATEGORY_THUMBSTICKS],   //
+	         modes->modes[IPC_IO_CATEGORY_OUTPUTS]);
+
+	return ipc_server_set_client_io_modes(s, _ics, client_id, modes);
+}
+
+xrt_result_t
 ipc_handle_system_set_client_controller_freeze(volatile struct ipc_client_state *_ics,
                                                uint32_t client_id,
                                                uint32_t freeze)
@@ -1715,7 +1841,8 @@ ipc_handle_system_set_hold_pose_when_off(volatile struct ipc_client_state *_ics,
 	IPC_INFO(s, "System setting hold-pose-when-off to %s.", hold ? "on" : "off");
 
 	u_device_set_hold_pose_when_off(hold != 0);
-	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF, hold != 0 ? 1.0f : 0.0f, 0.0f, 0.0f);
+	ipc_server_settings_set(&s->settings, IPC_SERVER_SETTING_HOLD_POSE_WHEN_OFF, hold != 0 ? 1.0f : 0.0f, 0.0f,
+	                        0.0f);
 
 	return XRT_SUCCESS;
 }
@@ -2248,7 +2375,8 @@ ipc_handle_device_get_tracked_pose(volatile struct ipc_client_state *ics,
 	}
 
 	// Special case the headpose.
-	bool disabled = ics->client_state.io_blocks.block_poses && name != XRT_INPUT_GENERIC_HEAD_POSE;
+	bool disabled = ipc_server_input_io_category(name) == IPC_IO_CATEGORY_POSES &&
+	                ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_POSES) == IPC_IO_MODE_ZERO;
 	bool active_on_client = input->active;
 
 	// We have been disabled but the client hasn't called update.
@@ -2273,7 +2401,7 @@ ipc_handle_device_get_hand_tracking(volatile struct ipc_client_state *ics,
                                     struct xrt_hand_joint_set *out_value,
                                     int64_t *out_timestamp)
 {
-	if (ics->client_state.io_blocks.block_hand_tracking) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_HAND_TRACKING) == IPC_IO_MODE_ZERO) {
 		out_value->is_active = false;
 		return XRT_SUCCESS;
 	}
@@ -2587,7 +2715,7 @@ ipc_handle_device_set_output(volatile struct ipc_client_state *ics,
 	xrt_result_t xret = ipc_server_validate_output_value(ics, value);
 	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_validate_output_value");
 
-	if (ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) == IPC_IO_MODE_ZERO) {
 		return XRT_SUCCESS;
 	}
 
@@ -2653,7 +2781,7 @@ ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
 	os_mutex_lock(&ics->server->global_state.lock);
 
 	// Blocked outputs still take the PCM. The device is not asked to play it.
-	if (!ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) != IPC_IO_MODE_ZERO) {
 		struct xrt_output_value value = {
 		    .type = XRT_OUTPUT_VALUE_TYPE_PCM_VIBRATION,
 		    .pcm_vibration =

@@ -46,6 +46,13 @@
 			{"name": "blocks", "type": "struct ipc_client_io_blocks"}
 		]
 	},
+
+	"system_set_client_io_modes": {
+		"in": [
+			{"name": "id", "type": "uint32_t"},
+			{"name": "modes", "type": "struct ipc_client_io_modes"}
+		]
+	},
 	
 	"system_get_client_session_running_state": {
 		"in": [

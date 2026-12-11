@@ -153,7 +153,7 @@ ipc_handle_io_cache_read(volatile struct ipc_client_state *ics,
 		return XRT_SUCCESS;
 	}
 
-	ipc_server_client_filter_blocked_inputs(ics, inputs, input_count);
+	ipc_server_client_filter_inputs(ics, xic, generation_id, inputs, input_count);
 	ipc_server_client_filter_blocked_outputs(ics, outputs, output_count);
 
 	if (input_count > 0) {
@@ -241,7 +241,7 @@ ipc_handle_io_cache_set_output(volatile struct ipc_client_state *ics,
 	xrt_result_t xret = ipc_server_validate_output_value(ics, value);
 	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_validate_output_value");
 
-	if (ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) == IPC_IO_MODE_ZERO) {
 		return XRT_SUCCESS;
 	}
 
@@ -294,7 +294,7 @@ ipc_handle_io_cache_set_haptic_output(volatile struct ipc_client_state *ics,
 	os_mutex_lock(&ics->server->global_state.lock);
 
 	// Blocked outputs still take the PCM. The device is not asked to play it.
-	if (!ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) != IPC_IO_MODE_ZERO) {
 		struct xrt_output_value value = {
 		    .type = XRT_OUTPUT_VALUE_TYPE_PCM_VIBRATION,
 		    .pcm_vibration =
@@ -337,6 +337,10 @@ ipc_handle_io_cache_get_output_limits(volatile struct ipc_client_state *ics,
 xrt_result_t
 ipc_handle_io_cache_destroy(volatile struct ipc_client_state *ics, uint32_t id)
 {
+	if (id < IPC_MAX_CLIENT_IO_CACHES && ics->objects.xics[id] != NULL) {
+		ipc_server_client_forget_held_inputs(ics, ics->objects.xics[id]);
+	}
+
 	return ipc_server_objects_destroy_xic(ics, id);
 }
 

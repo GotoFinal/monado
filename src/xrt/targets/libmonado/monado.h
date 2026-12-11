@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 17
+#define MND_API_VERSION_MINOR 18
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -209,6 +209,49 @@ typedef enum mnd_io_block_flags
 	MND_IO_BLOCK_INPUTS = (1u << 2u),
 	MND_IO_BLOCK_OUTPUTS = (1u << 3u),
 } mnd_io_block_flags_t;
+
+/*!
+ * Kinds of IO a client can be given a @ref mnd_io_mode_t for, see
+ * @ref mnd_root_set_client_io_modes.
+ *
+ * Supported in version 1.18 and above.
+ */
+typedef enum mnd_io_category
+{
+	//! Poses of everything but the head.
+	MND_IO_CATEGORY_POSES = 0,
+	MND_IO_CATEGORY_HAND_TRACKING = 1,
+	//! Clicks and touches.
+	MND_IO_CATEGORY_BUTTONS = 2,
+	//! One-dimensional analog inputs: triggers, grip, force.
+	MND_IO_CATEGORY_TRIGGERS = 3,
+	//! Thumbsticks and trackpads.
+	MND_IO_CATEGORY_THUMBSTICKS = 4,
+	//! Haptics.
+	MND_IO_CATEGORY_OUTPUTS = 5,
+	MND_IO_CATEGORY_COUNT = 6,
+} mnd_io_category_t;
+
+/*!
+ * What a client gets for one @ref mnd_io_category_t. When several clients ask
+ * for modes, the strictest applies: zero over hold over pass.
+ *
+ * Supported in version 1.18 and above.
+ */
+typedef enum mnd_io_mode
+{
+	//! The live values.
+	MND_IO_MODE_PASS = 0,
+	/*!
+	 * The values the client saw when holding started, so a held grip stays
+	 * held and a pushed thumbstick stays pushed. For poses: the controllers
+	 * stay where they were, as with @ref mnd_root_set_client_controller_freeze.
+	 * Not for hand tracking and outputs.
+	 */
+	MND_IO_MODE_HOLD = 1,
+	//! Nothing: inputs read as zero and inactive, poses as untracked, outputs are dropped.
+	MND_IO_MODE_ZERO = 2,
+} mnd_io_mode_t;
 
 /*!
  * Types of view configurations.
@@ -421,6 +464,41 @@ mnd_root_toggle_client_io_active(mnd_root_t *root, uint32_t client_id);
  */
 mnd_result_t
 mnd_root_set_client_io_blocks(mnd_root_t *root, uint32_t client_id, mnd_io_block_flags_t block_flags);
+
+/*!
+ * Set what the client with the given ID gets for each kind of IO, on behalf
+ * of this connection. The modes last until set again or until this connection
+ * closes, so a crashed caller gives the client its IO back. Modes set by other
+ * connections and by @ref mnd_root_set_client_io_blocks are kept apart; the
+ * strictest of them applies.
+ *
+ * Supported in version 1.18 and above.
+ *
+ * @param root       The libmonado state.
+ * @param client_id  ID of the client to set the modes for.
+ * @param modes      A mode for each @ref mnd_io_category_t, indexed by it.
+ * @param mode_count How many entries @p modes has, at most
+ *                   @ref MND_IO_CATEGORY_COUNT; categories past it are passed.
+ *
+ * @return MND_SUCCESS on success, MND_ERROR_INVALID_VALUE for a mode a
+ *         category doesn't have
+ */
+mnd_result_t
+mnd_root_set_client_io_modes(mnd_root_t *root, uint32_t client_id, const mnd_io_mode_t *modes, uint32_t mode_count);
+
+/*!
+ * Get the modes that apply to the client with the given ID: what every
+ * connection asked for combined.
+ *
+ * Supported in version 1.18 and above.
+ *
+ * @param root       The libmonado state.
+ * @param client_id  ID of the client.
+ * @param out_modes  Receives a mode for each @ref mnd_io_category_t, indexed by it.
+ * @param mode_count How many entries @p out_modes has room for.
+ */
+mnd_result_t
+mnd_root_get_client_io_modes(mnd_root_t *root, uint32_t client_id, mnd_io_mode_t *out_modes, uint32_t mode_count);
 
 /*!
  * Get the session state for the client at the given index.

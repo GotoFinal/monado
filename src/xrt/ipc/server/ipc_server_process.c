@@ -561,8 +561,9 @@ power_off_devices_on_exit(struct ipc_server *s)
 	}
 
 	if (asked > 0) {
-		IPC_INFO(s, "Turning off %u controller(s) and tracker(s) on exit (IPC_POWER_OFF_ON_EXIT=0 to keep them on)",
-		         asked);
+		IPC_INFO(
+		    s, "Turning off %u controller(s) and tracker(s) on exit (IPC_POWER_OFF_ON_EXIT=0 to keep them on)",
+		    asked);
 	}
 }
 
@@ -874,6 +875,48 @@ set_active_client_locked(struct ipc_server *s, uint32_t client_id)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Work out the IO modes that apply to @p ics from its io_blocks and the modes
+ * clients asked for it, and the controller freeze from those and its own
+ * request.
+ */
+static void
+update_io_modes_locked(volatile struct ipc_client_state *ics)
+{
+	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
+	struct ipc_client_io_modes modes = {0};
+	const uint32_t zero = IPC_IO_MODE_ZERO;
+	modes.modes[IPC_IO_CATEGORY_POSES] = iob->block_poses ? zero : IPC_IO_MODE_PASS;
+	modes.modes[IPC_IO_CATEGORY_HAND_TRACKING] = iob->block_hand_tracking ? zero : IPC_IO_MODE_PASS;
+	modes.modes[IPC_IO_CATEGORY_BUTTONS] = iob->block_inputs ? zero : IPC_IO_MODE_PASS;
+	modes.modes[IPC_IO_CATEGORY_TRIGGERS] = iob->block_inputs ? zero : IPC_IO_MODE_PASS;
+	modes.modes[IPC_IO_CATEGORY_THUMBSTICKS] = iob->block_inputs ? zero : IPC_IO_MODE_PASS;
+	modes.modes[IPC_IO_CATEGORY_OUTPUTS] = iob->block_outputs ? zero : IPC_IO_MODE_PASS;
+
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		for (uint32_t c = 0; c < IPC_IO_CATEGORY_COUNT; c++) {
+			uint32_t requested = ics->io_mode_requests[i].modes[c];
+			if (requested > modes.modes[c]) {
+				modes.modes[c] = requested;
+			}
+		}
+	}
+
+	for (uint32_t c = 0; c < IPC_IO_CATEGORY_COUNT; c++) {
+		// Bumped before the mode is, so a reader seeing the new mode never takes the last hold's values.
+		if (modes.modes[c] == IPC_IO_MODE_HOLD && ics->client_state.io_modes.modes[c] != IPC_IO_MODE_HOLD) {
+			ics->io_hold_epoch[c]++;
+		}
+		ics->client_state.io_modes.modes[c] = modes.modes[c];
+	}
+
+	bool freeze = ics->freeze_requested || modes.modes[IPC_IO_CATEGORY_POSES] == IPC_IO_MODE_HOLD;
+	if (freeze && !ics->freeze_controllers) {
+		ics->freeze_epoch++;
+	}
+	ics->freeze_controllers = freeze;
+}
+
 static xrt_result_t
 toggle_io_client_locked(struct ipc_server *s, uint32_t client_id)
 {
@@ -885,6 +928,7 @@ toggle_io_client_locked(struct ipc_server *s, uint32_t client_id)
 	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
 	bool io_active = iob->block_poses && iob->block_hand_tracking && iob->block_inputs && iob->block_outputs;
 	iob->block_poses = iob->block_hand_tracking = iob->block_inputs = iob->block_outputs = !io_active;
+	update_io_modes_locked(ics);
 
 	return XRT_SUCCESS;
 }
@@ -899,6 +943,37 @@ set_client_io_blocks_locked(struct ipc_server *s, uint32_t client_id, const stru
 
 	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
 	*iob = *blocks;
+	update_io_modes_locked(ics);
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+set_client_io_modes_locked(struct ipc_server *s,
+                           volatile struct ipc_client_state *owner,
+                           uint32_t client_id,
+                           const struct ipc_client_io_modes *modes)
+{
+	for (uint32_t c = 0; c < IPC_IO_CATEGORY_COUNT; c++) {
+		uint32_t mode = modes->modes[c];
+		bool holdable = c != IPC_IO_CATEGORY_HAND_TRACKING && c != IPC_IO_CATEGORY_OUTPUTS;
+		if (mode > IPC_IO_MODE_ZERO || (mode == IPC_IO_MODE_HOLD && !holdable)) {
+			IPC_WARN(s, "Invalid io mode %u for category %u.", mode, c);
+			return XRT_ERROR_IPC_FAILURE;
+		}
+	}
+
+	if (owner->server_thread_index < 0 || owner->server_thread_index >= IPC_MAX_CLIENTS) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+	if (ics == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	ics->io_mode_requests[owner->server_thread_index] = *modes;
+	update_io_modes_locked(ics);
 
 	return XRT_SUCCESS;
 }
@@ -916,7 +991,8 @@ set_client_controller_freeze_locked(struct ipc_server *s, uint32_t client_id, bo
 	if (freeze) {
 		ics->freeze_epoch++;
 	}
-	ics->freeze_controllers = freeze;
+	ics->freeze_requested = freeze;
+	update_io_modes_locked(ics);
 
 	return XRT_SUCCESS;
 }
@@ -1198,7 +1274,6 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 		if (available) {
 			xret = xrt_instance_create_system(s->xinst, &s->xsys, &s->xsysd, &s->xso, &s->xsysc);
 			IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create_system", error);
-
 		}
 	}
 
@@ -1298,6 +1373,48 @@ ipc_server_set_client_io_blocks(struct ipc_server *s, uint32_t client_id, const 
 	os_mutex_unlock(&s->global_state.lock);
 
 	return xret;
+}
+
+xrt_result_t
+ipc_server_set_client_io_modes(struct ipc_server *s,
+                               volatile struct ipc_client_state *owner,
+                               uint32_t client_id,
+                               const struct ipc_client_io_modes *modes)
+{
+	os_mutex_lock(&s->global_state.lock);
+	xrt_result_t xret = set_client_io_modes_locked(s, owner, client_id, modes);
+	os_mutex_unlock(&s->global_state.lock);
+
+	return xret;
+}
+
+void
+ipc_server_drop_io_mode_requests_locked(struct ipc_server *s, volatile struct ipc_client_state *owner)
+{
+	int32_t index = owner->server_thread_index;
+	if (index < 0 || index >= IPC_MAX_CLIENTS) {
+		return;
+	}
+
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		volatile struct ipc_client_state *ics = &s->threads[i].ics;
+		volatile struct ipc_client_io_modes *requested = &ics->io_mode_requests[index];
+
+		bool any = false;
+		for (uint32_t c = 0; c < IPC_IO_CATEGORY_COUNT; c++) {
+			any = any || requested->modes[c] != IPC_IO_MODE_PASS;
+		}
+		if (!any) {
+			continue;
+		}
+
+		U_ZERO((struct ipc_client_io_modes *)requested);
+		if (ics->client_state.id != 0) {
+			IPC_INFO(s, "Dropping the io modes client %u asked for client %u.", owner->client_state.id,
+			         ics->client_state.id);
+			update_io_modes_locked(ics);
+		}
+	}
 }
 
 xrt_result_t
@@ -1525,8 +1642,8 @@ view_scale_change_run(struct ipc_server *s, float target, int64_t last_request_n
 	double side_by_side_bytes = 0.0;
 	if (have_memory && !debug_get_bool_option_view_scale_dip_always()) {
 		const double measured = s->view_scale_change.bytes_per_scale_unit;
-		const double per_unit =
-		    measured > 0.0 ? measured * IPC_VIEW_SCALE_ESTIMATE_FACTOR : IPC_VIEW_SCALE_UNMEASURED_BYTES_PER_UNIT;
+		const double per_unit = measured > 0.0 ? measured * IPC_VIEW_SCALE_ESTIMATE_FACTOR
+		                                       : IPC_VIEW_SCALE_UNMEASURED_BYTES_PER_UNIT;
 
 		side_by_side_bytes = per_unit * view_scale_unit(target);
 		side_by_side = (double)free_before >= side_by_side_bytes + (double)IPC_VIEW_SCALE_RESERVE_BYTES;
@@ -1661,11 +1778,12 @@ view_scale_change_run(struct ipc_server *s, float target, int64_t last_request_n
 		         from, effective, w, h, (double)w * (double)h / 1e6, followers, (double)dip_ns / 1e6, dip,
 		         bytes_to_gib(freed), bytes_to_gib(free_before), bytes_to_gib((uint64_t)estimate_bytes));
 	} else if (side_by_side) {
-		IPC_INFO(s,
-		         "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s). No stop at "
-		         "a low resolution: %.1f GiB free, at most %.1f GiB needed while the apps hold both sizes.",
-		         from, effective, w, h, (double)w * (double)h / 1e6, followers, bytes_to_gib(free_before),
-		         bytes_to_gib((uint64_t)side_by_side_bytes));
+		IPC_INFO(
+		    s,
+		    "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s). No stop at "
+		    "a low resolution: %.1f GiB free, at most %.1f GiB needed while the apps hold both sizes.",
+		    from, effective, w, h, (double)w * (double)h / 1e6, followers, bytes_to_gib(free_before),
+		    bytes_to_gib((uint64_t)side_by_side_bytes));
 	} else {
 		IPC_INFO(s, "Default view scale %.0f%% -> %.0f%%: %ux%u per eye (%.1f megapixels), %u client(s).", from,
 		         effective, w, h, (double)w * (double)h / 1e6, followers);
@@ -1682,7 +1800,8 @@ view_scale_change_run(struct ipc_server *s, float target, int64_t last_request_n
 
 		bool pending = false;
 		os_thread_helper_lock(&s->view_scale_change.oth);
-		pending = s->view_scale_change.pending || !os_thread_helper_is_running_locked(&s->view_scale_change.oth);
+		pending =
+		    s->view_scale_change.pending || !os_thread_helper_is_running_locked(&s->view_scale_change.oth);
 		os_thread_helper_unlock(&s->view_scale_change.oth);
 		if (pending) {
 			return;
@@ -1696,7 +1815,8 @@ view_scale_change_run(struct ipc_server *s, float target, int64_t last_request_n
 		const bool took = units > 0.0 && free_after < free_before;
 		const bool gave = units < 0.0 && free_after > free_before;
 		const uint64_t bytes = took ? free_before - free_after : (gave ? free_after - free_before : 0);
-		if (!dipped && fabs(units) >= IPC_VIEW_SCALE_MIN_MEASURE_UNITS && bytes >= IPC_VIEW_SCALE_MIN_MEASURE_BYTES) {
+		if (!dipped && fabs(units) >= IPC_VIEW_SCALE_MIN_MEASURE_UNITS &&
+		    bytes >= IPC_VIEW_SCALE_MIN_MEASURE_BYTES) {
 			s->view_scale_change.bytes_per_scale_unit = (double)bytes / fabs(units);
 		}
 

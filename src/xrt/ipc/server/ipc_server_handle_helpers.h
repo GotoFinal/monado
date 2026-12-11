@@ -26,51 +26,56 @@ extern "C" {
  */
 
 /*!
- * Is the given input blocked for this client by its @ref ipc_client_io_blocks.
+ * The @ref ipc_io_category of an input, @ref IPC_IO_CATEGORY_COUNT for the
+ * ones no mode applies to: the head pose, face and body tracking.
+ *
+ * @ingroup ipc_server
+ */
+static inline enum ipc_io_category
+ipc_server_input_io_category(enum xrt_input_name name)
+{
+	switch (XRT_GET_INPUT_TYPE(name)) {
+	case XRT_INPUT_TYPE_POSE:
+		return name == XRT_INPUT_GENERIC_HEAD_POSE ? IPC_IO_CATEGORY_COUNT : IPC_IO_CATEGORY_POSES;
+	case XRT_INPUT_TYPE_HAND_TRACKING: return IPC_IO_CATEGORY_HAND_TRACKING;
+	case XRT_INPUT_TYPE_BOOLEAN: return IPC_IO_CATEGORY_BUTTONS;
+	case XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE:
+	case XRT_INPUT_TYPE_VEC1_MINUS_ONE_TO_ONE: return IPC_IO_CATEGORY_TRIGGERS;
+	case XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE:
+	case XRT_INPUT_TYPE_VEC3_MINUS_ONE_TO_ONE: return IPC_IO_CATEGORY_THUMBSTICKS;
+	case XRT_INPUT_TYPE_BODY_TRACKING:
+	case XRT_INPUT_TYPE_FACE_TRACKING: return IPC_IO_CATEGORY_COUNT;
+	}
+
+	return IPC_IO_CATEGORY_COUNT;
+}
+
+/*!
+ * The @ref ipc_io_mode that applies to @p category for this client.
+ *
+ * @ingroup ipc_server
+ */
+static inline enum ipc_io_mode
+ipc_server_client_io_mode(volatile struct ipc_client_state *ics, enum ipc_io_category category)
+{
+	return (enum ipc_io_mode)ics->client_state.io_modes.modes[category];
+}
+
+/*!
+ * Whether any input this client reads is changed by its IO modes.
  *
  * @ingroup ipc_server
  */
 static inline bool
-ipc_server_client_is_input_blocked(volatile struct ipc_client_state *ics, enum xrt_input_name name)
+ipc_server_client_filters_inputs(volatile struct ipc_client_state *ics)
 {
-	volatile struct ipc_client_io_blocks *iob = &ics->client_state.io_blocks;
-
-	switch (XRT_GET_INPUT_TYPE(name)) {
-	case XRT_INPUT_TYPE_POSE: return iob->block_poses && name != XRT_INPUT_GENERIC_HEAD_POSE;
-	case XRT_INPUT_TYPE_HAND_TRACKING: return iob->block_hand_tracking;
-	case XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE:
-	case XRT_INPUT_TYPE_VEC1_MINUS_ONE_TO_ONE:
-	case XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE:
-	case XRT_INPUT_TYPE_VEC3_MINUS_ONE_TO_ONE:
-	case XRT_INPUT_TYPE_BOOLEAN: return iob->block_inputs;
-	// Don't block face or body tracking.
-	case XRT_INPUT_TYPE_BODY_TRACKING:
-	case XRT_INPUT_TYPE_FACE_TRACKING: return false;
+	for (uint32_t c = 0; c < IPC_IO_CATEGORY_COUNT; c++) {
+		if (c != IPC_IO_CATEGORY_OUTPUTS && ics->client_state.io_modes.modes[c] != IPC_IO_MODE_PASS) {
+			return true;
+		}
 	}
 
 	return false;
-}
-
-/*!
- * Zero out the inputs that are blocked for this client, in place.
- *
- * @ingroup ipc_server
- */
-static inline void
-ipc_server_client_filter_blocked_inputs(volatile struct ipc_client_state *ics,
-                                        struct xrt_input *inputs,
-                                        uint32_t input_count)
-{
-	for (uint32_t i = 0; i < input_count; i++) {
-		enum xrt_input_name name = inputs[i].name;
-		if (!ipc_server_client_is_input_blocked(ics, name)) {
-			continue;
-		}
-
-		// Keep the name, clients find inputs by name.
-		U_ZERO(&inputs[i]);
-		inputs[i].name = name;
-	}
 }
 
 /*!
@@ -83,7 +88,7 @@ ipc_server_client_filter_blocked_outputs(volatile struct ipc_client_state *ics,
                                          struct xrt_output *outputs,
                                          uint32_t output_count)
 {
-	if (!ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) != IPC_IO_MODE_ZERO) {
 		return;
 	}
 

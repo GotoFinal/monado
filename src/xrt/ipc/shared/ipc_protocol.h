@@ -423,6 +423,50 @@ struct ipc_client_io_blocks
 };
 
 /*!
+ * Kinds of IO whose mode can be set per client, see @ref ipc_client_io_modes.
+ *
+ * @ingroup ipc
+ */
+enum ipc_io_category
+{
+	//! Poses of everything but the head.
+	IPC_IO_CATEGORY_POSES = 0,
+	IPC_IO_CATEGORY_HAND_TRACKING = 1,
+	//! Boolean inputs: clicks and touches.
+	IPC_IO_CATEGORY_BUTTONS = 2,
+	//! One-dimensional analog inputs: triggers, grip, force.
+	IPC_IO_CATEGORY_TRIGGERS = 3,
+	//! Two- and three-dimensional analog inputs: thumbsticks, trackpads.
+	IPC_IO_CATEGORY_THUMBSTICKS = 4,
+	IPC_IO_CATEGORY_OUTPUTS = 5,
+	IPC_IO_CATEGORY_COUNT = 6,
+};
+
+/*!
+ * What a client gets for one @ref ipc_io_category. Ordered by strictness: when
+ * several clients ask for a mode, the highest one applies.
+ *
+ * @ingroup ipc
+ */
+enum ipc_io_mode
+{
+	IPC_IO_MODE_PASS = 0,
+	//! The value the client saw when holding started, for inputs; the pose then, for poses.
+	IPC_IO_MODE_HOLD = 1,
+	IPC_IO_MODE_ZERO = 2,
+};
+
+/*!
+ * A mode for each @ref ipc_io_category, indexed by it.
+ *
+ * @ingroup ipc
+ */
+struct ipc_client_io_modes
+{
+	uint32_t modes[IPC_IO_CATEGORY_COUNT];
+};
+
+/*!
  * State for a connected application.
  *
  * @ingroup ipc
@@ -437,7 +481,10 @@ struct ipc_app_state
 	bool session_visible;
 	bool session_focused;
 	bool session_overlay;
+	//! As set by system_set_client_io_blocks, see @ref io_modes for what applies.
 	struct ipc_client_io_blocks io_blocks;
+	//! The modes that apply: those of @ref io_blocks and of every system_set_client_io_modes call combined.
+	struct ipc_client_io_modes io_modes;
 	uint32_t z_order;
 	pid_t pid;
 	struct xrt_application_info info;

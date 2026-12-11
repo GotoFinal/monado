@@ -128,7 +128,7 @@ ipc_handle_hand_tracker_locate(volatile struct ipc_client_state *ics,
 	xrt_result_t xret = ipc_server_objects_get_xspc_and_validate(ics, base_space_id, &base_space);
 	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xspc_and_validate");
 
-	if (ics->client_state.io_blocks.block_hand_tracking) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_HAND_TRACKING) == IPC_IO_MODE_ZERO) {
 		*out_location = (struct xrt_hand_tracker_location){
 		    .is_active = false, // Assignment here for clarity.
 		};
@@ -150,7 +150,7 @@ ipc_handle_hand_tracker_set_output(volatile struct ipc_client_state *ics,
 	xrt_result_t xret = ipc_server_validate_output_value(ics, value);
 	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_validate_output_value");
 
-	if (ics->client_state.io_blocks.block_outputs) {
+	if (ipc_server_client_io_mode(ics, IPC_IO_CATEGORY_OUTPUTS) == IPC_IO_MODE_ZERO) {
 		return XRT_SUCCESS;
 	}
 

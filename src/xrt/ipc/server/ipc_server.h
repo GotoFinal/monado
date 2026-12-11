@@ -71,6 +71,8 @@ extern "C" {
 #define IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS IPC_MAX_CLIENT_SWAPCHAINS
 #define IPC_MAX_CLIENT_SPACES 128
 #define IPC_MAX_CLIENT_FUTURES 128
+//! Devices and io caches a client reads inputs from.
+#define IPC_MAX_CLIENT_HELD_INPUT_SOURCES (XRT_SYSTEM_MAX_DEVICES + IPC_MAX_CLIENT_IO_CACHES)
 
 struct xrt_instance;
 struct xrt_body_tracker;
@@ -95,6 +97,24 @@ struct ipc_swapchain_data
 	uint32_t image_count;
 
 	bool active;
+};
+
+/*!
+ * The input values a client is held at, for one device or io cache it reads
+ * inputs from, see @ref IPC_IO_MODE_HOLD.
+ *
+ * @ingroup ipc_server
+ */
+struct ipc_held_inputs
+{
+	//! The xrt_device or xrt_io_cache, NULL if this slot is free.
+	const void *source;
+	//! The io cache's layout generation the values are for.
+	uint64_t generation;
+	uint32_t count;
+	struct xrt_input *values;
+	//! Per input, the io_hold_epoch of its category when its value was taken, zero if never.
+	uint32_t *epochs;
 };
 
 
@@ -268,6 +288,23 @@ struct ipc_client_state
 	//! Per-space: the controller's held relation (in its tracking origin's
 	//! space), located from in place of the live one while frozen.
 	struct xrt_space_relation space_freeze_relation[IPC_MAX_CLIENT_SPACES];
+
+	//! Set by system_set_client_controller_freeze; @ref freeze_controllers also follows a held pose mode.
+	bool freeze_requested;
+
+	/*!
+	 * IO modes other clients asked for this one with system_set_client_io_modes,
+	 * indexed by the asking client's server_thread_index, cleared when it
+	 * disconnects. client_state.io_modes is what they come to with io_blocks.
+	 * Protected by the global lock.
+	 */
+	struct ipc_client_io_modes io_mode_requests[IPC_MAX_CLIENTS];
+
+	//! Per category: bumped each time it starts being held, so its inputs are taken again.
+	uint32_t io_hold_epoch[IPC_IO_CATEGORY_COUNT];
+
+	//! Held input values, only touched by this client's own thread.
+	struct ipc_held_inputs held_inputs[IPC_MAX_CLIENT_HELD_INPUT_SOURCES];
 
 	/*!
 	 * A per-client recommended view config was set for this client (by
@@ -690,6 +727,54 @@ ipc_server_toggle_io_client(struct ipc_server *s, uint32_t client_id);
  */
 xrt_result_t
 ipc_server_set_client_io_blocks(struct ipc_server *s, uint32_t client_id, const struct ipc_client_io_blocks *blocks);
+
+/*!
+ * Set the IO modes @p owner asks for the client @p client_id. They last until
+ * changed or until @p owner disconnects; the strictest mode any client asks
+ * for applies.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_set_client_io_modes(struct ipc_server *s,
+                               volatile struct ipc_client_state *owner,
+                               uint32_t client_id,
+                               const struct ipc_client_io_modes *modes);
+
+/*!
+ * Drop the IO modes @p owner asked for any client, when it disconnects.
+ * Called with the global lock held.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_drop_io_mode_requests_locked(struct ipc_server *s, volatile struct ipc_client_state *owner);
+
+/*!
+ * Zero the inputs whose mode is @ref IPC_IO_MODE_ZERO for this client and put
+ * in the held values of those whose mode is @ref IPC_IO_MODE_HOLD, in place.
+ * Per-client thread only.
+ *
+ * @param source     The xrt_device or xrt_io_cache the inputs are from.
+ * @param generation The io cache's layout generation, zero for a device.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_client_filter_inputs(volatile struct ipc_client_state *ics,
+                                const void *source,
+                                uint64_t generation,
+                                struct xrt_input *inputs,
+                                uint32_t input_count);
+
+/*!
+ * Forget the held input values from @p source, NULL for all of them.
+ * Per-client thread only.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_client_forget_held_inputs(volatile struct ipc_client_state *ics, const void *source);
 
 /*!
  * Freeze (hold in place) or unfreeze the hand-controller poses delivered to this
