@@ -11,6 +11,7 @@ set(tests
     tests_glue_device
     tests_glue_frameserver
     tests_glue_imu_sink
+    tests_glue_system_context
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
@@ -84,6 +85,7 @@ target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_system_context PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)

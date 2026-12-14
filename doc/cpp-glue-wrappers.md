@@ -23,6 +23,7 @@ This page covers how they work, how to use them, and their limitations.
 | `@ref HandTrackerBase` | `glue/g_hand_tracker.hpp` | `@ref xrt_hand_tracker` | `fromXHT()` |
 | `@ref FrameServerBase` | `glue/g_frameserver.hpp` | `@ref xrt_fs` | `fromXFS()` |
 | `@ref FrameNodeBase` | `glue/g_frame_node.hpp` | `@ref xrt_frame_node` | `fromFrameNode()` |
+| `@ref SystemContextBase` | `glue/g_system_context.hpp` | `@ref xrt_system_context` | `fromSystemContext()` |
 | `@ref BlobSinkBase` | `glue/g_blob_sink.hpp` | `@ref t_blob_sink` | `fromBlobSink()` |
 | `@ref ImuSinkBase` | `glue/g_imu_sink.hpp` | `@ref xrt_imu_sink` | `fromImuSink()` |
 
