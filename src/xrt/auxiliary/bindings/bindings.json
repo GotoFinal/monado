@@ -3079,8 +3079,7 @@
 					"components": ["click", "touch", "position"],
 					"dpad_emulation": {
 						"position": "position",
-						"activate": "click",
-						"center": true
+						"center": false
 					},
 					"monado_bindings": {
 						"click": "XRT_INPUT_VIVE_COSMOS_THUMBSTICK_CLICK",
@@ -3187,7 +3186,7 @@
 					}
 				},
 				"/input/squeeze": {
-					"type": "button",
+					"type": "trigger",
 					"localized_name": "Squeeze",
 					"components": ["click", "touch", "value"],
 					"monado_bindings": {
@@ -3212,8 +3211,7 @@
 					"components": ["click", "touch", "position"],
 					"dpad_emulation": {
 						"position": "position",
-						"activate": "click",
-						"center": true
+						"center": false
 					},
 					"monado_bindings": {
 						"click": "XRT_INPUT_VIVE_FOCUS3_THUMBSTICK_CLICK",
